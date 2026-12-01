@@ -2,10 +2,18 @@
 # Docker 镜像构建与发布
 #
 # 触发条件：
-#   - push 到 main/master：构建并推送 latest + sha-xxxx + 分支名标签
-#   - push 标签 v*       ：按语义化版本推送（1.2.3 / 1.2 / latest）
-#   - pull_request       ：只构建不推送（验证 Dockerfile 没坏）
-#   - 手动触发           ：可指定是否推送、目标平台
+#   - push 任意分支（含 feat/*）：自动构建；推送到 main/master 额外打 latest
+#   - push 标签 vX.Y.Z         ：发布语义化版本（X.Y.Z / X.Y / latest）
+#   - pull_request             ：只构建不推送（验证 Dockerfile 没坏）
+#   - 手动触发                 ：可指定是否推送、目标平台
+#
+# 规则化版本号（取代随机 sha / 分支名）：
+#   - 基础版本 BASE 取自 pyproject.toml 的 version（当前 0.3.0）。
+#   - 发布（push tag vX.Y.Z）        → 镜像版本 `X.Y.Z`，另打 `X.Y` + `latest`。
+#   - 非 tag 推送（含 feat/*）      → `BASE-<分支slug>.<run_number>`（语义化预发布），
+#     例如 `0.3.0-feat-ashare-foundation.42`；另打 `<分支slug>` + `sha-xxxxxxx`。
+#     run_number 单调递增，保证“接续前面的版本号”而非随机串。
+#   - 完整版本号写入 OCI `image.version`（APP_VERSION build-arg）。
 #
 # 镜像地址：
 #   - ghcr.io/<owner>/<repo>（metadata-action 会自动转小写）
@@ -17,7 +25,8 @@
 #   2. 仓库 Settings → Secrets and variables → Actions 添加：
 #      ALIYUN_REGISTRY_USERNAME  阿里云 ACR 用户名
 #      ALIYUN_REGISTRY_PASSWORD  阿里云 ACR 密码（个人版为固定密码，企业版为访问凭证）
-#   3. 推一个 tag：git tag v0.3.0 && git push origin v0.3.0
+#   3. 发布（语义化版本）：先把 pyproject.toml version 改成 X.Y.Z，
+#      git tag vX.Y.Z && git push origin vX.Y.Z
 #   4. 拉取：
 #      docker pull ghcr.io/<owner>/<repo>:0.3.0
 #      docker pull registry.cn-hangzhou.aliyuncs.com/cuijingtao-image/alpha-agents:0.3.0
@@ -26,7 +35,7 @@ name: Docker
 
 on:
   push:
-    branches: [main, master]
+    branches: ["**"]
     tags: ["v*"]
   pull_request:
     branches: [main, master]
@@ -60,7 +69,7 @@ jobs:
     environment: aliyun-container
     outputs:
       pushed: ${{ steps.gate.outputs.push }}
-      version: ${{ steps.meta.outputs.version }}
+      version: ${{ steps.version.outputs.version }}
       tags: ${{ steps.meta.outputs.tags }}
     steps:
       - name: 检出代码
@@ -107,6 +116,51 @@ jobs:
           username: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
           password: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
 
+      - name: 计算规则化版本号
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          # 基础版本：从 pyproject.toml 读 version
+          base=$(grep -m1 -E '^version[[:space:]]*=' pyproject.toml \
+            | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)
+          base="${base:-0.0.0}"
+          echo "基础版本 BASE=$base"
+
+          is_release="false"
+          # 分支名 slug：小写，非 [a-z0-9._-] → '-'，去首尾 '-'
+          slug=$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')
+          [ -z "$slug" ] && slug="unknown"
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ] \
+             && printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            # 发布：push tag vX.Y.Z
+            version="${REF_NAME#v}"
+            tag="$version"
+            is_release="true"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            # PR 预览：BASE-pr<num>.<run>（不推送，仅本地/验证）
+            num="${REF_NAME%%/*}"
+            version="${base}-pr${num}.${RUN_NUMBER}"
+            tag="$version"
+          else
+            # 非 tag 推送（含 feat/*）：BASE-<slug>.<run_number>（语义化预发布，非随机串）
+            version="${base}-${slug}.${RUN_NUMBER}"
+            tag="$version"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "is_release=$is_release" >> "$GITHUB_OUTPUT"
+          echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          echo "规则化版本 version=$version tag=$tag is_release=$is_release"
+
       - name: 生成镜像元数据（标签 / OCI 标签）
         id: meta
         uses: docker/metadata-action@v5
@@ -115,8 +169,9 @@ jobs:
             ghcr.io/${{ github.repository }}
             registry.cn-hangzhou.aliyuncs.com/cuijingtao-image/alpha-agents
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.version.outputs.tag }}
+            type=semver,pattern={{version}},enable=${{ steps.version.outputs.is_release }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.version.outputs.is_release }}
             type=ref,event=branch
             type=ref,event=pr
             type=sha,prefix=sha-,format=short
@@ -135,7 +190,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            APP_VERSION=${{ steps.meta.outputs.version }}
+            APP_VERSION=${{ steps.version.outputs.version }}
             VCS_REF=${{ github.sha }}
             BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
           cache-from: type=gha
