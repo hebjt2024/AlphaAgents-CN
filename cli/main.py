@@ -246,9 +246,6 @@ from rich.table import Table
 from rich.text import Text
 
 # Tree：树形组件，用于显示层级结构数据
-# 公告系统：获取和显示公告
-from cli.announcements import display_announcements, fetch_announcements
-
 # AnalystType：分析师类型枚举（market、social、news、fundamentals）
 # 统计回调处理器：跟踪 LLM 调用和 token 使用统计
 from cli.stats_handler import StatsCallbackHandler
@@ -1024,28 +1021,22 @@ def get_user_selections():
 
     # 构建欢迎内容
     welcome_content = f"{welcome_ascii}\n"
-    welcome_content += "[bold green]TradingAgents: Multi-Agents LLM Financial Trading Framework - CLI[/bold green]\n\n"
+    welcome_content += "[bold green]AlphaAgents-CN: A 股多智能体投研系统 - CLI[/bold green]\n\n"
     welcome_content += "[bold]Workflow Steps:[/bold]\n"
     welcome_content += "I. Analyst Team (r) II. Research Team (r) III. Trader (r) IV. Risk Management (r) V. Portfolio Management\n\n"
-    welcome_content += (
-        "[dim]Built by [Tauric Research](https://github.com/TauricResearch)[/dim]"
-    )
+    welcome_content += "[dim]基于 TradingAgents 架构 · Apache-2.0[/dim]"
 
     # Align.center() 将内容水平居中
     welcome_box = Panel(
         welcome_content,
         border_style="green",
         padding=(1, 2),
-        title="Welcome to TradingAgents",
-        subtitle="Multi-Agents LLM Financial Trading Framework",
+        title="Welcome to AlphaAgents-CN",
+        subtitle="A 股多智能体投研系统",
     )
     console.print(Align.center(welcome_box))
     console.print()
     console.print()  # 额外的垂直间距
-
-    # 获取并显示公告
-    announcements = fetch_announcements()
-    display_announcements(console, announcements)
 
     # ------------------------------------------------------------------
     # 辅助函数：create_question_box()

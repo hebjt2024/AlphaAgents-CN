@@ -3159,6 +3159,7 @@ function reportView(data) {
     evidence_assessment: pick('evidence_assessment'),
     model_decision: pick('model_decision'),
     run_metrics: pick('run_metrics'),
+    decision_text_plain: pick('decision_text_plain'),
   };
 }
 function markdownContent(value) {
@@ -3384,7 +3385,9 @@ function finalDecisionSectionHtml(view, plainText = false) {
     return reportDetailsHtml('最终决策', `<div class="trust-banner blocked"><strong>最终决策：HOLD</strong><div>${escapeHtml(blockedDecisionText(view))}</div></div><div class="plain-note">原始最终决策文本未作为可执行结论展示。</div>`, true, 'final-decision blocked-decision');
   }
   const original = markdownContent(view.source.decision_text) || markdownContent(view.reports.final_trade_decision);
-  const plain = markdownContent(view.source.decision_text_plain);
+  const plain = markdownContent(view.decision_text_plain)
+    || markdownContent(view.source.decision_text_plain)
+    || markdownContent(view.meta.decision_text_plain);
   const text = plainText ? original : (plain || original);
   return reportDetailsHtml('最终决策', `<div class="md">${renderMarkdown(text)}</div>`, true, 'final-decision');
 }
@@ -3415,7 +3418,7 @@ function renderResult(data) {
   $('decisionBadge').className = 'decision ' + cls;
   $('decisionBadge').textContent = decisionLabel(decision);
 
-  const plainAvailable = !blocked && !!(view.source.decision_text_plain && String(view.source.decision_text_plain).trim());
+  const plainAvailable = !blocked && !!String((view.decision_text_plain || view.source.decision_text_plain || '')).trim();
   const toggleBtn = $('textModeBtn');
   if (toggleBtn) {
     toggleBtn.style.display = plainAvailable ? '' : 'none';
@@ -3457,7 +3460,7 @@ function exportResultMarkdown(data = state.lastResult) {
   }
   const finalMd = blocked
     ? `最终决策：HOLD\n\n${blockedDecisionText(view)}\n\n原始最终决策文本未作为可执行结论展示。`
-    : (markdownContent(view.source.decision_text_plain) || markdownContent(view.source.decision_text) || markdownContent(view.reports.final_trade_decision));
+    : (markdownContent(view.decision_text_plain) || markdownContent(view.source.decision_text_plain) || markdownContent(view.source.decision_text) || markdownContent(view.reports.final_trade_decision));
   if (finalMd) md += `## 最终决策\n\n${finalMd}\n\n`;
   ANALYST_REPORT_KEYS.forEach(key => {
     const text = markdownContent(view.reports[key]);
@@ -5229,7 +5232,7 @@ async function openReport(id) {
     html += trustSummaryHtml(r);
     html += decisionSectionsHtml(view);
     const finalTradeDecision = view.source.decision_text || view.reports.final_trade_decision;
-    if (directionalDecisionBlocked(view) || finalTradeDecision || view.source.decision_text_plain) html += finalDecisionSectionHtml(view);
+    if (directionalDecisionBlocked(view) || finalTradeDecision || view.decision_text_plain || view.source.decision_text_plain) html += finalDecisionSectionHtml(view);
     html += analystSectionsHtml(view);
     html += structuredDecisionSectionHtml(view);
     $('modalBody').innerHTML = html;
@@ -5602,13 +5605,15 @@ function ensurePortfolioChart() {
 async function loadPortfolio() {
   $('pfPositionsTable').innerHTML = '<tr><td colspan="8" class="muted">加载中…</td></tr>';
   try {
-    const [portfolio, performance] = await Promise.all([
+    const [portfolio, performance, transactions] = await Promise.all([
       apiFetch('/api/portfolio'),
       apiFetch('/api/portfolio/performance'),
+      apiFetch('/api/portfolio/transactions').catch(() => ({ items: [] })),
     ]);
     if (!portfolio.success) throw new Error(portfolio.message || '组合加载失败');
     renderPortfolio(portfolio.portfolio || {});
     renderPortfolioPerformance(performance || {});
+    renderPortfolioTransactions((transactions && transactions.items) || []);
   } catch (e) {
     $('pfPositionsTable').innerHTML = `<tr><td colspan="8" class="muted">加载失败: ${escapeHtml(String(e))}</td></tr>`;
     $('pfRisk').innerHTML = `<span class="down">加载失败: ${escapeHtml(String(e))}</span>`;
@@ -5649,6 +5654,32 @@ function renderPortfolio(portfolio) {
       ? `<div class="down" style="font-size:12px;">${breaches.map(x => '• ' + escapeHtml(x)).join('<br>')}</div>`
       : '<div class="up" style="font-size:12px;">✓ 未触发单票 / 行业 / 总仓位上限</div>'}
     <div class="hint" style="margin-top:8px;">单票 ${pct((health.limits || {}).max_single_weight, 0)} · 行业 ${pct((health.limits || {}).max_sector_weight, 0)} · 总仓位 ${pct((health.limits || {}).max_total_weight, 0)}</div>`;
+}
+function renderPortfolioTransactions(items) {
+  const el = $('pfTransactionsTable');
+  if (!el) return;
+  if (!items.length) {
+    el.innerHTML = '<tr><td colspan="7" class="muted">暂无成交流水。通过“记录成交”或成交接口产生后会显示在这里。</td></tr>';
+    return;
+  }
+  const sideLabel = s => {
+    const v = String(s || '').toUpperCase();
+    if (v === 'BUY') return '<span class="up">买入</span>';
+    if (v === 'SELL') return '<span class="down">卖出</span>';
+    return escapeHtml(String(s || ''));
+  };
+  el.innerHTML = items.map(t => {
+    const pnl = Number(t.realized_pnl || 0);
+    return `<tr>
+      <td>${escapeHtml(String(t.trade_date || ''))}</td>
+      <td><b>${escapeHtml(String(t.ticker || ''))}</b></td>
+      <td>${sideLabel(t.side)}</td>
+      <td style="text-align:right;">${Number(t.quantity || 0).toLocaleString('zh-CN')}</td>
+      <td style="text-align:right;">${Number(t.price || 0).toFixed(3)}</td>
+      <td style="text-align:right;">${money(t.fee)}</td>
+      <td style="text-align:right;" class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${money(pnl)}</td>
+    </tr>`;
+  }).join('');
 }
 function renderPortfolioPerformance(data) {
   const perf = data.performance || {};

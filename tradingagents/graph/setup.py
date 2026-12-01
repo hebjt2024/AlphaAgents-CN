@@ -289,8 +289,11 @@ def _execute_tool_calls(tool_node, ai_message) -> list[ToolMessage]:
     单个工具失败也只返回错误结果，不会中断整轮分析。
     """
     tools_by_name = getattr(tool_node, "tools_by_name", {}) or {}
-    messages: list[ToolMessage] = []
-    for call in getattr(ai_message, "tool_calls", None) or []:
+    calls = list(getattr(ai_message, "tool_calls", None) or [])
+    if not calls:
+        return []
+
+    def _run_one(call) -> ToolMessage:
         name = str(call.get("name") or "")
         args = call.get("args") or {}
         tool_call_id = str(call.get("id") or "")
@@ -305,10 +308,16 @@ def _execute_tool_calls(tool_node, ai_message) -> list[ToolMessage]:
             except Exception as exc:
                 content = f"工具执行失败：{type(exc).__name__}: {exc}"
                 logger.warning("工具 %s 执行失败：%s: %s", name, type(exc).__name__, exc)
-        messages.append(
-            ToolMessage(content=content, tool_call_id=tool_call_id, name=name)
-        )
-    return messages
+        return ToolMessage(content=content, tool_call_id=tool_call_id, name=name)
+
+    # 同一轮内的多个工具调用互不依赖，并行执行缩短等待；
+    # 保持与请求相同的顺序返回；单工具走直连避免线程开销。
+    if len(calls) == 1:
+        return [_run_one(calls[0])]
+    max_workers = min(len(calls), 8)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [_submit_with_context(pool, _run_one, call) for call in calls]
+        return [future.result() for future in futures]
 
 
 def _compact_tool_message(message):

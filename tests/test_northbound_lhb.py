@@ -104,7 +104,9 @@ class NorthboundTests(unittest.TestCase):
 
         self.assertIn("北向净流入合计: 3.00 亿元", output)
         self.assertIn("最新交易日北向净流入: 5.00 亿元", output)
-        self.assertNotIn("2026-12-01", output)
+        # 未来数据不得泄露进数据段；头部的真实抓取时间不算数据泄露
+        data_section = output.split("\n\n", 1)[-1]
+        self.assertNotIn("2026-12-01", data_section)
         self.assertNotIn("99.0", output)
 
     def test_stale_data_warning(self):
@@ -184,7 +186,9 @@ class DragonTigerTests(unittest.TestCase):
         self.assertIn("最近上榜次数: 1 次", output)
         self.assertIn("龙虎榜净买额", output)
         self.assertNotIn("000001", output)
-        self.assertNotIn("2026-12-01", output)
+        # 未来数据不得泄露进数据段；头部的真实抓取时间不算数据泄露
+        data_section = output.split("\n\n", 1)[-1]
+        self.assertNotIn("2026-12-01", data_section)
 
     def test_non_a_share(self):
         with patch.object(

@@ -48,6 +48,7 @@ GLOSSARY: dict[str, str] = {
     "停牌": "暂时不能交易",
     "流动性": "能不能顺畅地买到卖出",
     "融资": "借钱买股票",
+    "融资融券": "借钱买股票、借股卖出",
     "整数倍": "100 股的倍数",
     # 技术指标
     "EMA": "短期均线",
@@ -174,12 +175,21 @@ def _shorten(text: str, limit: int) -> str:
     text = str(text or "").strip()
     if len(text) <= limit:
         return text
-    # 优先在句号/分号处断开，读起来不突兀
-    for mark in ("。", "；", "，", ";", ",", " "):
+    # 优先在句号/分号/括号边界处断开，读起来不突兀
+    for mark in ("。", "；", "，", ";", ",", " ", "（", "）"):
         index = text.rfind(mark, 0, limit)
         if index >= limit // 2:
-            return text[: index + 1].rstrip() + "…"
-    return text[:limit].rstrip() + "…"
+            return _balance_parens(text[: index + 1].rstrip()) + "…"
+    return _balance_parens(text[:limit].rstrip()) + "…"
+
+
+def _balance_parens(text: str) -> str:
+    """截断后若留下未闭合的全角括号，砍掉最后一个未闭合的左括号。"""
+    if text.count("（") > text.count("）"):
+        index = text.rfind("（")
+        if index >= 0:
+            return text[:index].rstrip()
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -241,17 +251,55 @@ def explain_terms(
         if is_code:
             output.append(chunk)
             continue
-        for term, meaning in ordered:
-            if term in explained or term not in chunk:
-                continue
-            # 已经自带解释（"T+1（当天买入…）"）就不再重复加括号
-            if f"{term}（" in chunk:
-                explained.add(term)
-                continue
-            chunk = chunk.replace(term, f"{term}（{meaning}）", 1)
-            explained.add(term)
-        output.append(chunk)
+        output.append(_explain_in_chunk(chunk, ordered, explained))
     return "".join(output)
+
+
+def _iter_term_matches(text: str, term: str):
+    """产出 term 在 text 中的匹配起点；拉丁词加词边界，不误伤 EMA5/EMA20。"""
+    pattern = re.escape(term)
+    if term[0].isascii() and term[0].isalnum():
+        pattern = r"(?<![A-Za-z0-9])" + pattern
+    if term[-1].isascii() and term[-1].isalnum():
+        pattern = pattern + r"(?![A-Za-z0-9])"
+    for match in re.finditer(pattern, text):
+        yield match.start()
+
+
+def _explain_in_chunk(
+    chunk: str,
+    ordered: list[tuple[str, str]],
+    explained: set[str],
+) -> str:
+    """在**原始** chunk 上找匹配，左起优先、长词优先、不重叠、不重扫已插入内容。"""
+    events: list[tuple[int, int, str, str]] = []
+    for term, meaning in ordered:
+        if not term or term in explained:
+            continue
+        if term not in chunk:
+            continue
+        # 已经自带解释（"T+1（当天买入…）"）就不再重复加括号
+        if f"{term}（" in chunk:
+            explained.add(term)
+            continue
+        for start in _iter_term_matches(chunk, term):
+            events.append((start, start + len(term), term, meaning))
+    if not events:
+        return chunk
+    events.sort(key=lambda event: (event[0], -(event[1] - event[0])))
+    result: list[str] = []
+    cursor = 0
+    for start, end, term, meaning in events:
+        if term in explained:
+            continue
+        if start < cursor:
+            continue  # 与已替换区间重叠（如均线 ⊂ EMA+均线），跳过
+        result.append(chunk[cursor:start])
+        result.append(f"{term}（{meaning}）")
+        cursor = end
+        explained.add(term)
+    result.append(chunk[cursor:])
+    return "".join(result)
 
 
 def strip_structured_block(text: str) -> str:
@@ -380,6 +428,19 @@ def _explain_prices(plan: dict, decision: str = "") -> list[dict[str, str]]:
 # ---------------------------------------------------------------------------
 # 人话结论卡
 # ---------------------------------------------------------------------------
+# 兼容 "## 执行摘要" 与 "2. **执行摘要（Executive Summary）**" 两种小节标题。
+_NUMBERED_HEADING_RE = re.compile(r"^\d+\.\s*\*\*")
+_SUMMARY_HEADING_RE = re.compile(
+    r"^(?:#+\s*|\d+\.\s*\*{0,2})\s*(?:\d+\.\s*)?.*(?:执行摘要|Executive Summary)",
+    re.IGNORECASE,
+)
+
+
+def _is_summary_heading(stripped: str) -> bool:
+    """判断一行是否为"执行摘要"小节标题（# 开头或编号加粗）。"""
+    return bool(_SUMMARY_HEADING_RE.match(stripped))
+
+
 def extract_summary_bullets(decision_text: str, limit: int = 6) -> list[str]:
     """从报告的"执行摘要"小节里取要点条目。
 
@@ -394,9 +455,7 @@ def extract_summary_bullets(decision_text: str, limit: int = 6) -> list[str]:
     start = -1
     for index, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("#") and (
-            "执行摘要" in stripped or "Executive Summary" in stripped
-        ):
+        if _is_summary_heading(stripped):
             start = index + 1
             break
     if start < 0:
@@ -405,7 +464,7 @@ def extract_summary_bullets(decision_text: str, limit: int = 6) -> list[str]:
     bullets: list[str] = []
     for line in lines[start:]:
         stripped = line.strip()
-        if stripped.startswith("#"):
+        if stripped.startswith("#") or _NUMBERED_HEADING_RE.match(stripped):
             break
         if not stripped:
             continue

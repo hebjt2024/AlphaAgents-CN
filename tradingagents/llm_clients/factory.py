@@ -175,25 +175,48 @@ def create_llm_client(
         # 创建 OpenAIClient 实例
         # 传入 model、base_url，以及 provider 标识（让 OpenAIClient 知道是哪个提供商）
         # **kwargs 把额外的参数（如 api_key、timeout）透传给 OpenAIClient
-        return OpenAIClient(model, base_url, provider=provider_lower, **kwargs)
+        return _warn_if_model_unknown(
+            OpenAIClient(model, base_url, provider=provider_lower, **kwargs)
+        )
 
     # xAI 的 Grok 也使用 OpenAI 兼容的 API 格式
     # 单独判断是因为 xAI 需要特殊处理 API 地址
     if provider_lower == "xai":
-        return OpenAIClient(model, base_url, provider="xai", **kwargs)
+        return _warn_if_model_unknown(
+            OpenAIClient(model, base_url, provider="xai", **kwargs)
+        )
 
     # ---- Anthropic 客户端 ----
     # Anthropic 的 Claude 使用独立的 API 格式，需要专门的客户端
     if provider_lower == "anthropic":
-        return AnthropicClient(model, base_url, **kwargs)
+        return _warn_if_model_unknown(AnthropicClient(model, base_url, **kwargs))
 
     # ---- Google 客户端 ----
     # Google 的 Gemini 使用独立的 API 格式，需要专门的客户端
     if provider_lower == "google":
-        return GoogleClient(model, base_url, **kwargs)
+        return _warn_if_model_unknown(GoogleClient(model, base_url, **kwargs))
 
     # 如果提供商名称不在以上任何列表中，抛出异常
     # 【什么是 raise？】主动抛出异常，通知调用者出了问题
     # ValueError 是 Python 内置异常，表示"参数值不合法"
     # f"..." 是 f-string，{provider} 会被替换为实际传入的值
     raise ValueError(f"Unsupported LLM provider: {provider}")
+
+
+def _warn_if_model_unknown(client: BaseLLMClient) -> BaseLLMClient:
+    """创建后调用 ``validate_model()``；模型不在已知白名单时仅告警、不阻断。
+
+    本项目允许任意 OpenAI 兼容端点 / 第三方（如 MiniMax、本地模型），
+    未知模型名不一定是错误，因此不抛异常，仅提示用户核对拼写。
+    """
+    import logging
+
+    try:
+        if not client.validate_model():
+            logging.getLogger(__name__).warning(
+                "模型 %s 不在已知白名单中，将继续调用；请确认模型名拼写与服务商支持。",
+                getattr(client, "model", "?"),
+            )
+    except Exception:  # 校验失败绝不影响客户端创建
+        pass
+    return client

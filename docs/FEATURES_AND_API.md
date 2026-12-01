@@ -431,7 +431,7 @@ WebUI 支持的 provider 默认模型：
 | `AKSHARE_MAX_RETRIES` | 默认 3 |
 | `AKSHARE_BASE_DELAY` | 默认 2.0 |
 | `AKSHARE_REQUEST_INTERVAL` | 默认 0.5 |
-| `TQDM_DISABLE` | 设为 1 可关闭部分 AkShare 进度条 |
+| `TA_SHOW_PROGRESS` | AkShare 进度条默认静默；设为 1 可临时显示 |
 | `YFINANCE_PROXY` | 可选 |
 | `HTTPS_PROXY` | 可选 |
 

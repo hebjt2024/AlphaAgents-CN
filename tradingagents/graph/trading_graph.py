@@ -257,6 +257,7 @@ from tradingagents.runtime import set_current_trade_date
 from tradingagents.services.observability import (
     RunMetrics,
     set_current_metrics,
+    stage_timer,
 )
 
 # 记忆持久化：把角色记忆落到 SQLite，使记忆能跨分析、跨进程存活。
@@ -916,52 +917,54 @@ flowchart TD
         execution_error: BaseException | None = None
         try:
             try:
-                init_agent_state = self.propagator.create_initial_state(
-                    company_name, trade_date, horizon
-                )
-                final_state = init_agent_state
-                args = self.propagator.get_graph_args()
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                elif stream:
-                    args["stream_mode"] = ["values", "updates"]
-                    for mode, payload in self.graph.stream(init_agent_state, **args):
-                        if cancel_event is not None and cancel_event.is_set():
-                            cancelled = True
-                            break
-                        if mode == "values" and isinstance(payload, dict):
-                            final_state = payload
-                        if on_chunk is not None:
-                            on_chunk(mode, payload)
-                    cancelled = cancelled or (
-                        cancel_event is not None and cancel_event.is_set()
+                with stage_timer("graph_execution", metrics):
+                    init_agent_state = self.propagator.create_initial_state(
+                        company_name, trade_date, horizon
                     )
-                elif self.debug:
-                    for chunk in self.graph.stream(init_agent_state, **args):
-                        if cancel_event is not None and cancel_event.is_set():
-                            cancelled = True
-                            break
-                        final_state = chunk
-                        messages = chunk.get("messages") or []
-                        if messages:
-                            messages[-1].pretty_print()
-                    cancelled = cancelled or (
-                        cancel_event is not None and cancel_event.is_set()
-                    )
-                else:
-                    final_state = self.graph.invoke(init_agent_state, **args)
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
+                    final_state = init_agent_state
+                    args = self.propagator.get_graph_args()
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                    elif stream:
+                        args["stream_mode"] = ["values", "updates"]
+                        for mode, payload in self.graph.stream(init_agent_state, **args):
+                            if cancel_event is not None and cancel_event.is_set():
+                                cancelled = True
+                                break
+                            if mode == "values" and isinstance(payload, dict):
+                                final_state = payload
+                            if on_chunk is not None:
+                                on_chunk(mode, payload)
+                        cancelled = cancelled or (
+                            cancel_event is not None and cancel_event.is_set()
+                        )
+                    elif self.debug:
+                        for chunk in self.graph.stream(init_agent_state, **args):
+                            if cancel_event is not None and cancel_event.is_set():
+                                cancelled = True
+                                break
+                            final_state = chunk
+                            messages = chunk.get("messages") or []
+                            if messages:
+                                messages[-1].pretty_print()
+                        cancelled = cancelled or (
+                            cancel_event is not None and cancel_event.is_set()
+                        )
+                    else:
+                        final_state = self.graph.invoke(init_agent_state, **args)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
             except BaseException as exc:
                 execution_error = exc
 
             try:
-                final_state, decision = self._finalize_analysis(
-                    final_state,
-                    completed=execution_error is None and not cancelled,
-                    cancelled=cancelled,
-                    error=execution_error,
-                )
+                with stage_timer("finalize", metrics):
+                    final_state, decision = self._finalize_analysis(
+                        final_state,
+                        completed=execution_error is None and not cancelled,
+                        cancelled=cancelled,
+                        error=execution_error,
+                    )
             except BaseException:
                 if execution_error is None:
                     raise

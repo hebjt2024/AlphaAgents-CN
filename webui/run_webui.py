@@ -1,5 +1,5 @@
 """
-TradingAgents Web UI 启动脚本
+AlphaAgents-CN Web UI 启动脚本
 
 用法：
     python webui/run_webui.py              # 默认端口 8000
@@ -30,7 +30,7 @@ logging.basicConfig(
 )
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="TradingAgents Web UI")
+    parser = argparse.ArgumentParser(description="AlphaAgents-CN Web UI")
     parser.add_argument("--port", type=int, default=8000, help="服务端口（默认 8000）")
     parser.add_argument(
         "--host",
@@ -47,7 +47,7 @@ if __name__ == "__main__":
     import uvicorn
 
     print("=" * 58)
-    print("  TradingAgents - 多智能体金融交易分析系统")
+    print("  AlphaAgents-CN - A 股多智能体投研系统")
     print("=" * 58)
     print("  Web UI 服务启动中...")
     print(f"  地址: http://{args.host}:{args.port}")

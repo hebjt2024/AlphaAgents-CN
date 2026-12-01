@@ -132,8 +132,16 @@ def normalize_decision(value: Any) -> str:
     return max(candidates, key=lambda item: item[0])[1]
 
 
-#: 评级小节的标题关键词（组合经理固定输出 "## 1. 评级（Rating）"）。
+#: 评级小节的标题关键词（组合经理输出 "## 1. 评级（Rating）" 或 "1. **评级（Rating）**"）。
 _RATING_HEADINGS = ("评级", "rating")
+
+# 兼容不带 # 的编号加粗标题："1. **评级（Rating）**：**持有（Hold）**"，
+# 决策词可能就写在标题同一行。
+_NUMBERED_RATING_RE = re.compile(
+    r"(?m)^\s*\d+\.\s*\*{0,2}\s*(?:评级|rating)\s*"
+    r"(?:[（(][^）)]*[）)])?\s*\*{0,2}\s*[:：]\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE,
+)
 
 
 def extract_rating_decision(text: str) -> str:
@@ -178,27 +186,15 @@ def extract_rating_decision(text: str) -> str:
     # 评级小节里取**第一个**决策词：作者写下评级时的措辞才是结论，
     # 后面跟着的通常是解释（例如"持有（Hold）表示……"）。
     block = "\n".join(section)
-    return _decision_from_explicit_text(block)
+    decision = _decision_from_explicit_text(block)
+    if decision:
+        return decision
 
-
-def _first_decision_in(text: str) -> str:
-    """取文本中**首次**出现的决策词（评级小节专用）。"""
-    if not text:
-        return ""
-    upper = text.upper()
-    lowered = text.lower()
-    candidates: list[tuple[int, str]] = []
-    for decision in ALLOWED_DECISIONS:
-        index = upper.find(decision)
-        if index >= 0:
-            candidates.append((index, decision))
-    for key, decision in _ALIASES.items():
-        index = lowered.find(key.lower())
-        if index >= 0:
-            candidates.append((index, decision))
-    if not candidates:
-        return ""
-    return min(candidates, key=lambda item: item[0])[1]
+    # 兜底：不带 # 的编号加粗标题，决策词写在标题同一行（"1. **评级**：**持有**"）。
+    match = _NUMBERED_RATING_RE.search(raw)
+    if match:
+        return _decision_from_explicit_text(match.group("value"))
+    return ""
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:
@@ -297,11 +293,13 @@ def parse_structured_decision(
         source = "fallback"
         warnings.append("决策词无法识别或不在允许枚举内，已使用回退值")
 
-    confidence = _confidence(
-        payload.get("confidence")
-        or payload.get("confidence_pct")
-        or payload.get("score")
-    )
+    # confidence=0 是有效取值（"完全没把握"），不能用 `or` 链跳过它去取 score；
+    # 只有在该键缺失或无法解析为数字时才回退到 confidence_pct / score。
+    confidence = _confidence(payload.get("confidence"))
+    if confidence is None:
+        confidence = _confidence(payload.get("confidence_pct"))
+    if confidence is None:
+        confidence = _confidence(payload.get("score"))
     key_points = _as_list(
         payload.get("key_points") or payload.get("keyPoints") or payload.get("points")
     )
@@ -348,30 +346,35 @@ def parse_structured_decision(
 
 
 def format_structured_decision(value: dict[str, Any]) -> str:
-    """把结构化决策渲染成简短 Markdown，供报告/通知使用。"""
+    """把结构化决策渲染成可读 Markdown，供报告/通知使用。
+
+    各段之间留空行，列表项独立成行，保证 Markdown 渲染器（marked/GFM）
+    正确分段——此前用单个 ``\n`` 连接，会把多个 ``**字段**`` 糊进同一个段落，
+    并把 ``**风险提示**``/``**引用**`` 吞进上一个列表项。
+    """
     if not value:
         return ""
-    lines = [
-        f"**决策**：{value.get('decision') or 'HOLD'}"
-        + (
-            f"（置信度 {value.get('confidence')}%）"
-            if value.get("confidence") is not None
-            else ""
-        )
-    ]
+    blocks: list[str] = []
+    head = f"**决策**：{value.get('decision') or 'HOLD'}"
+    if value.get("confidence") is not None:
+        head += f"（置信度 {value.get('confidence')}%）"
+    blocks.append(head)
     if value.get("summary"):
-        lines.append(f"**摘要**：{value['summary']}")
+        blocks.append(f"**摘要**：{value['summary']}")
     points = value.get("key_points") or []
     if points:
-        lines.append("**关键论点**：")
-        lines.extend(f"- {item}" for item in points)
+        blocks.append("**关键论点**：\n" + "\n".join(f"- {item}" for item in points))
     flags = value.get("risk_flags") or []
     if flags:
-        lines.append("**风险提示**：" + "；".join(str(item) for item in flags))
+        blocks.append(
+            "**风险提示**：\n" + "\n".join(f"- {item}" for item in flags)
+        )
     citations = value.get("citations") or []
     if citations:
-        lines.append("**引用**：" + "；".join(str(item) for item in citations[:8]))
-    return "\n".join(lines)
+        blocks.append(
+            "**引用**：\n" + "\n".join(f"- {item}" for item in citations[:8])
+        )
+    return "\n\n".join(blocks)
 
 
 __all__ = [

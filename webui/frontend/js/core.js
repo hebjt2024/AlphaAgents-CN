@@ -93,7 +93,7 @@
     try {
       if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
         installPurifyHook();
-        const html = marked.parse(String(text));
+        const html = marked.parse(String(text), { breaks: true });
         return DOMPurify.sanitize(html, {
           ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
           ALLOWED_ATTR: MARKDOWN_ALLOWED_ATTR,

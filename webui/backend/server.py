@@ -1490,6 +1490,8 @@ def run_analysis_sync(
                         "portfolio_evaluation": portfolio_evaluation,
                         "position_advice": position_advice,
                         "plain_summary": plain_summary,
+                        # 白话版：让报告中心回读也能拿到，与即时渲染/调度落库保持一致
+                        "decision_text_plain": decision_text_plain,
                     },
                 )
             except ApiError:

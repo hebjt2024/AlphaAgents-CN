@@ -54,17 +54,26 @@ def _direction_contradicts(a: str, b: str) -> bool:
 
 
 def _summary_line(final: str, level: str, mismatches: list[str], warnings: list[str]) -> str:
-    """给人看的一句话摘要。"""
+    """给人看的一句话摘要。
+
+    摘要只给结论 + 计数，明细由 ``mismatches`` / ``warnings`` 单独返回，
+    避免前端「横幅 + 下方列表」把同样内容重复两遍。
+    """
     if level == "contradicted":
         head = "矛盾"
     elif level == "warning":
         head = "有异议"
     else:
         head = "对齐"
-    detail = "；".join(mismatches + warnings)
-    if detail:
-        return f"结论校验{head}（最终：{final or '-'}）：{detail}"
-    return f"结论校验{head}（最终：{final or '-'}）"
+    base = f"结论校验{head}（最终：{final or '-'}）"
+    parts: list[str] = []
+    if mismatches:
+        parts.append(f"{len(mismatches)} 项矛盾")
+    if warnings:
+        parts.append(f"{len(warnings)} 项提示")
+    if parts:
+        return f"{base}：{'，'.join(parts)}"
+    return base
 
 
 def validate_investment_conclusion(

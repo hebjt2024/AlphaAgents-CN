@@ -1183,6 +1183,27 @@ def get_akshare_stock(
 # 2. 技术指标
 # ============================================================================
 
+# 技术指标历史行情缓存：同一标的+区间+复权的多个指标共享一次下载，
+# 避免 LLM 一轮里逐个问 rsi/macd/atr 时对每个指标重复拉取完整历史。
+_HIST_CACHE: dict = {}
+_HIST_CACHE_TTL = 120.0
+_HIST_CACHE_MAX = 64
+
+
+def _get_hist_cached(code: str, data_start: str, data_end: str, adjust: str):
+    key = (code, data_start, data_end, adjust)
+    now = time.time()
+    cached = _HIST_CACHE.get(key)
+    if cached and (now - cached[0]) < _HIST_CACHE_TTL:
+        return cached[1].copy()
+    df = get_stock_hist_with_fallback(code, data_start, data_end, adjust=adjust)
+    if df is not None and not df.empty:
+        _HIST_CACHE[key] = (now, df.copy())
+        if len(_HIST_CACHE) > _HIST_CACHE_MAX:
+            _HIST_CACHE.clear()
+    return df
+
+
 def get_akshare_indicators(
     symbol: Annotated[str, "股票代码"],
     indicator: Annotated[str, "技术指标名称，如 rsi, macd, close_50_sma"],
@@ -1249,8 +1270,8 @@ def get_akshare_indicators(
         data_start = (before - relativedelta(days=history_extra_days)).strftime("%Y%m%d")
         data_end = to_ak_date(curr_date)
 
-        # 获取历史行情（带多数据源容错：东方财富 → 新浪）
-        df = get_stock_hist_with_fallback(code, data_start, data_end, adjust="qfq")
+        # 获取历史行情（带多数据源容错：东方财富 → 新浪）+ 短 TTL 缓存，多指标共享一次下载
+        df = _get_hist_cached(code, data_start, data_end, "qfq")
 
         if df.empty:
             return f"No data found for indicator calculation of {symbol}"
