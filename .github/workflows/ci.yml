@@ -24,26 +24,26 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 安装 Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: 安装 uv + Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: requirements.txt
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-      - name: 安装依赖
+      # 严格按 uv.lock 安装：避免 pip 在 3.11/3.12 上解析到未测试的最新依赖
+      # （akshare 等按 Python 版本分叉，浮动安装会导致测不到的行为差异）。
+      - name: 安装依赖（uv.lock 锁定）
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio ruff
+          uv sync --frozen --extra dev
 
       - name: 代码检查 (ruff)
         run: |
-          ruff check tradingagents/ cli/ webui/ tests/
+          uv run ruff check tradingagents/ cli/ webui/ tests/
 
       - name: 运行测试
         run: |
-          pytest tests/ -v --tb=short
+          uv run pytest tests/ -v --tb=short
         env:
           # CI 中不触发真实网络请求
           AKSHARE_TEST_MODE: "1"
