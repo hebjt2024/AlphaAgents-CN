@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alphaagents-cn"
-version = "0.3.0"
+version = "0.6.0"
 description = "AlphaAgents-CN: A 股多智能体投研系统，基于 TradingAgents 架构"
 readme = "README.md"
 requires-python = ">=3.10"
