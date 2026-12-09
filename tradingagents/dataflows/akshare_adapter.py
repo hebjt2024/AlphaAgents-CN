@@ -42,6 +42,7 @@ from .ashare_rules import (
     report_available_date,
     risk_warnings,
 )
+from .singleflight import HISTORY_FLIGHTS
 
 # AkShare 是重量级可选依赖：缺失时模块仍可导入，
 # 便于在非 A 股场景、单元测试与文档生成环境中使用纯函数能力。
@@ -324,7 +325,7 @@ def retry_with_backoff(
     base_delay: float = None,
     max_delay: float = None,
     timeout: int = None,
-    use_timeout: bool = False,
+    use_timeout: bool = True,
 ):
     """
     带指数退避的重试包装器。
@@ -337,7 +338,12 @@ def retry_with_backoff(
       base_delay: 初始等待秒数（默认使用 AKSHARE_BASE_DELAY）
       max_delay: 最大等待秒数（默认使用 AKSHARE_MAX_DELAY）
       timeout: 请求超时时间（秒），默认使用 AKSHARE_TIMEOUT
-      use_timeout: 是否启用超时机制（默认 False）
+      use_timeout: 是否启用超时机制（默认 True）。
+
+        WHY 默认改为 True：AkShare 底层 requests 多数没有 timeout，
+        一次挂起的连接会永久占住分析师线程（工具调用线程池不设上限）。
+        这里用守护线程 + join(timeout) 给调用方一个明确上界。代价是超时
+        后后台线程仍可能跑到自然结束，但调用方不再被无限阻塞。
 
     返回：
       函数的返回值
@@ -576,6 +582,7 @@ _CHINESE_NAME_MAP = {
 # AkShare 实时查询缓存（模块级，避免重复调用）
 _name_cache: dict = {}
 _name_cache_loaded = False
+_NAME_CACHE_LOCK = threading.Lock()
 
 
 def resolve_name_by_code(symbol: str) -> str:
@@ -641,7 +648,17 @@ def _load_akshare_names() -> dict:
         {股票名称: 6位代码} 字典；加载失败时返回空字典（继续使用内置映射表）
     """
     _require_akshare()
+    if _name_cache_loaded:
+        return _name_cache
+    # 单飞：4 个并行分析师首次调用时只允许一个真正下载名称表。
+    with _NAME_CACHE_LOCK:
+        if _name_cache_loaded:
+            return _name_cache
+        return _load_akshare_names_locked()
 
+
+def _load_akshare_names_locked() -> dict:
+    """``_load_akshare_names`` 的临界区实现（调用方必须持有名称锁）。"""
     global _name_cache, _name_cache_loaded
     if _name_cache_loaded:
         return _name_cache
@@ -842,6 +859,11 @@ def _normalize_columns(df: "pd.DataFrame", column_map: dict) -> "pd.DataFrame":
     return df[keep].rename(columns=column_map).copy()
 
 
+_SINA_VOLUME_UNIT_NOTE = (
+    "# 数据说明: 成交量已由新浪的“股”换算为“手”（1 手 = 100 股），"
+    "与东方财富主数据源口径一致。"
+)
+
 _HIST_PRICE_COLUMNS = ("开盘", "最高", "最低", "收盘", "成交量")
 
 # 附加数值列（腾讯备用源提供）：成交额单位为元，换手率单位为 %
@@ -986,7 +1008,14 @@ def get_stock_hist_with_fallback(
         }
         normalized = _finalize_hist(_normalize_columns(df_sina, sina_map))
         if not normalized.empty:
-            return normalized
+            # 量纲归一：东财 stock_zh_a_hist 的成交量单位是"手"，新浪
+            # stock_zh_a_daily 的 volume 单位是"股"。不换算会让降级源的
+            # 成交量比主源大 100 倍，污染量比/换手/VWMA 与 LLM 的量能判断。
+            if "成交量" in normalized.columns:
+                normalized["成交量"] = (
+                    pd.to_numeric(normalized["成交量"], errors="coerce") / 100.0
+                )
+            return _attach_source_notes(normalized, _SINA_VOLUME_UNIT_NOTE)
 
     # ------------------------------------------------------------------
     # 第 3 级：腾讯财经（备选源 2）
@@ -1196,12 +1225,21 @@ def _get_hist_cached(code: str, data_start: str, data_end: str, adjust: str):
     cached = _HIST_CACHE.get(key)
     if cached and (now - cached[0]) < _HIST_CACHE_TTL:
         return cached[1].copy()
-    df = get_stock_hist_with_fallback(code, data_start, data_end, adjust=adjust)
-    if df is not None and not df.empty:
-        _HIST_CACHE[key] = (now, df.copy())
-        if len(_HIST_CACHE) > _HIST_CACHE_MAX:
-            _HIST_CACHE.clear()
-    return df
+
+    # 按 key 单飞：同一标的/区间/复权的并发请求只下载一次。
+    with HISTORY_FLIGHTS.key(key):
+        now = time.time()
+        cached = _HIST_CACHE.get(key)
+        if cached and (now - cached[0]) < _HIST_CACHE_TTL:
+            return cached[1].copy()
+        df = get_stock_hist_with_fallback(
+            code, data_start, data_end, adjust=adjust
+        )
+        if df is not None and not df.empty:
+            _HIST_CACHE[key] = (now, df.copy())
+            if len(_HIST_CACHE) > _HIST_CACHE_MAX:
+                _HIST_CACHE.clear()
+        return df
 
 
 def get_akshare_indicators(
@@ -1352,24 +1390,37 @@ def get_akshare_indicators(
 # 但调用较慢且容易触发限流，因此做 5 分钟进程内缓存。
 _SPOT_SNAPSHOT_CACHE = {"ts": 0.0, "df": None}
 _SPOT_SNAPSHOT_TTL = 300.0
+_SPOT_SNAPSHOT_LOCK = threading.Lock()
 
 
 def _get_spot_snapshot():
-    """获取东方财富 A 股全市场快照（带短时缓存）。"""
+    """获取东方财富 A 股全市场快照（带短时缓存 + 单飞）。
+
+    单飞很重要：``stock_zh_a_spot_em`` 内部按页请求（几十次 HTTP），
+    4 个并行分析师同时 miss 会各下载一份全市场，正是最容易触发 IP 限流的模式。
+    """
     _require_akshare()
     now = time.time()
     cached = _SPOT_SNAPSHOT_CACHE.get("df")
     if cached is not None and (now - _SPOT_SNAPSHOT_CACHE.get("ts", 0)) < _SPOT_SNAPSHOT_TTL:
         return cached
 
-    df = retry_with_backoff(
-        lambda: ak.stock_zh_a_spot_em(),
-        max_retries=2,
-        base_delay=AKSHARE_BASE_DELAY,
-    )
-    _SPOT_SNAPSHOT_CACHE["df"] = df
-    _SPOT_SNAPSHOT_CACHE["ts"] = now
-    return df
+    with _SPOT_SNAPSHOT_LOCK:
+        now = time.time()
+        cached = _SPOT_SNAPSHOT_CACHE.get("df")
+        if (
+            cached is not None
+            and (now - _SPOT_SNAPSHOT_CACHE.get("ts", 0)) < _SPOT_SNAPSHOT_TTL
+        ):
+            return cached
+        df = retry_with_backoff(
+            lambda: ak.stock_zh_a_spot_em(),
+            max_retries=2,
+            base_delay=AKSHARE_BASE_DELAY,
+        )
+        _SPOT_SNAPSHOT_CACHE["df"] = df
+        _SPOT_SNAPSHOT_CACHE["ts"] = now
+        return df
 
 
 def _find_code_column(df) -> str:
@@ -1462,6 +1513,9 @@ def _fetch_abstract_metrics(code: str, curr_date: str = None) -> dict:
 
     stock_financial_abstract 返回的列是报告期（如 20250930），
     这里只选择 <= curr_date 的最新一期，避免使用未来报告。
+
+    该接口需要逐年份抓取（单次可达 1 分钟），因此按 key 单飞：并发的
+    基本面/估值分析只允许一个线程真正下载。
     """
     cache_key = (code, str(curr_date or ""))
     now = time.time()
@@ -1469,13 +1523,24 @@ def _fetch_abstract_metrics(code: str, curr_date: str = None) -> dict:
     if cached and (now - cached[0]) < _ABSTRACT_TTL:
         return dict(cached[1])
 
+    with HISTORY_FLIGHTS.key(("abstract", cache_key)):
+        now = time.time()
+        cached = _ABSTRACT_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _ABSTRACT_TTL:
+            return dict(cached[1])
+        metrics = _load_abstract_metrics(code, curr_date)
+        _ABSTRACT_CACHE[cache_key] = (now, dict(metrics))
+        return dict(metrics)
+
+
+def _load_abstract_metrics(code: str, curr_date: str | None) -> dict:
+    """真正执行抓取与解析（调用方负责缓存与单飞）。"""
     df = retry_with_backoff(
         lambda: ak.stock_financial_abstract(symbol=code),
         max_retries=1,
         base_delay=AKSHARE_BASE_DELAY,
     )
     if df is None or df.empty or "指标" not in df.columns:
-        _ABSTRACT_CACHE[cache_key] = (now, {})
         return {}
 
     # 按“报告期 + 法定披露截止日”过滤，避免使用分析日尚未披露的财报。
@@ -1489,7 +1554,6 @@ def _fetch_abstract_metrics(code: str, curr_date: str = None) -> dict:
                 continue
         eligible.append(column)
     if not eligible:
-        _ABSTRACT_CACHE[cache_key] = (now, {})
         return {}
 
     latest_col = max(eligible, key=lambda c: str(c))
@@ -1505,7 +1569,6 @@ def _fetch_abstract_metrics(code: str, curr_date: str = None) -> dict:
         if name not in metrics or str(row.get("选项", "")) == "常用指标":
             metrics[name] = value
     metrics["_report_date"] = str(latest_col)
-    _ABSTRACT_CACHE[cache_key] = (now, dict(metrics))
     return metrics
 
 
@@ -1645,7 +1708,9 @@ def get_akshare_fundamentals(
         # 仅当分析日早于今天时才请求历史估值：当天/无日期时实时快照即可，
         # 从而避免每次分析都多打一次重量级接口。
         valuation = {}
-        _today = datetime.now().strftime("%Y-%m-%d")
+        from tradingagents.timeutil import today_cn
+
+        _today = today_cn().isoformat()
         if curr_date and str(curr_date)[:10] < _today:
             try:
                 valuation = _fetch_historical_valuation(code, curr_date)
@@ -1706,7 +1771,7 @@ def get_akshare_fundamentals(
             lines.append(f"风险提示: {warning}")
 
         # 历史分析时明确提示哪些字段是实时快照，避免被误当作历史值
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = today_cn().isoformat()
         if curr_date and str(curr_date)[:10] < today:
             if valuation:
                 lines.append(
@@ -1930,6 +1995,39 @@ def get_akshare_income_statement(
 # 7. 股东持股变动（内部交易替代）
 # ============================================================================
 
+#: 股东持股变动（全市场）缓存：按报告期缓存，TTL 6 小时。
+_HOLDING_CHANGE_CACHE: dict[str, tuple[float, "pd.DataFrame"]] = {}
+_HOLDING_CHANGE_TTL = 6 * 3600.0
+_HOLDING_CHANGE_LOCK = threading.Lock()
+
+
+def _get_holding_change_cached(query_date: str) -> "pd.DataFrame":
+    """获取某报告期的**全市场**股东持股变动（带 TTL 缓存 + 单飞）。
+
+    WHY：``stock_gdfx_holding_change_em`` 按 500 条/页翻页返回整个市场，
+    而调用方只用其中一只股票的行。没有缓存时，分析 10 只股票就要把全市场
+    下载 10 次（既慢又极易触发限流）。
+    """
+    now = time.time()
+    cached = _HOLDING_CHANGE_CACHE.get(query_date)
+    if cached and (now - cached[0]) < _HOLDING_CHANGE_TTL:
+        return cached[1].copy()
+    with _HOLDING_CHANGE_LOCK:
+        now = time.time()
+        cached = _HOLDING_CHANGE_CACHE.get(query_date)
+        if cached and (now - cached[0]) < _HOLDING_CHANGE_TTL:
+            return cached[1].copy()
+        df = retry_with_backoff(
+            lambda: ak.stock_gdfx_holding_change_em(date=query_date),
+            max_retries=AKSHARE_MAX_RETRIES,
+            base_delay=AKSHARE_BASE_DELAY,
+        )
+        if df is None:
+            df = pd.DataFrame()
+        _HOLDING_CHANGE_CACHE[query_date] = (now, df.copy())
+        return df
+
+
 def get_akshare_insider_transactions(
     ticker: Annotated[str, "股票代码"],
     curr_date: Annotated[str, "当前日期，格式 YYYY-MM-DD"] = None,
@@ -1948,34 +2046,33 @@ def get_akshare_insider_transactions(
         code = normalize_symbol(ticker)
 
         # 确定查询日期：使用传入日期的季度末，或当前日期的上一个季度末
+        from tradingagents.timeutil import now_cn
+
         if curr_date:
             curr_dt = datetime.strptime(curr_date, "%Y-%m-%d")
         else:
-            curr_dt = datetime.now()
+            curr_dt = now_cn().replace(tzinfo=None)
 
-        # 股东持股变动按季度披露，取最近一个已披露的季度末日期
-        # 季度末：3-31, 6-30, 9-30, 12-31
-        year = curr_dt.year
-        month = curr_dt.month
-        if month >= 11:
-            # 11-12月：三季报(9-30)已披露
-            query_date = f"{year}0930"
-        elif month >= 8:
-            # 8月：中报(6-30)已披露
-            query_date = f"{year}0630"
-        elif month >= 5:
-            # 5-7月：一季报(3-31)已披露
-            query_date = f"{year}0331"
-        else:
-            # 1-4月：上一年年报(12-31)已披露
-            query_date = f"{year-1}1231"
+        # 股东持股变动按季度披露。必须按**法定披露截止日**选择报告期，
+        # 而不是按月猜测：年报最晚 4-30、Q1 4-30、中报 8-31、三季报 10-31。
+        # 旧实现在 1-4 月使用上一年年报、8 月使用中报，会提前消费未披露数据。
+        cutoff = curr_dt.date()
+        disclosed: list[str] = []
+        for year in (cutoff.year - 1, cutoff.year):
+            for month, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
+                period = f"{year}{month:02d}{day:02d}"
+                available = report_available_date(period)
+                if available and available <= cutoff.isoformat():
+                    disclosed.append(period)
+        query_date = (
+            max(disclosed) if disclosed else f"{cutoff.year - 1}1231"
+        )
 
         # 使用重试机制获取股东持股变动数据
-        df = retry_with_backoff(
-            lambda: ak.stock_gdfx_holding_change_em(date=query_date),
-            max_retries=AKSHARE_MAX_RETRIES,
-            base_delay=AKSHARE_BASE_DELAY,
-        )
+        # WHY 缓存：``stock_gdfx_holding_change_em`` 返回的是**整个市场**该
+        # 季度的股东变动（按 500 条/页翻页），但我们只用其中一只股票的行。
+        # 不缓存的话，分析 10 只股票就要把全市场下载 10 次。
+        df = _get_holding_change_cached(query_date)
 
         if df.empty:
             return f"No shareholder change data found for '{ticker}'"
@@ -2003,6 +2100,36 @@ def get_akshare_insider_transactions(
 # ============================================================================
 # 7.5 资金流向（主力资金）
 # ============================================================================
+
+# 全市场资金流排行缓存：AkShare 内部按 100 条/页翻页（约 50+ 次请求），
+# 而北交所标的必然走这条兜底路径；不缓存会让每只北交所股票的分析都
+# 重新下载整个市场。10 分钟 TTL 与盘中刷新频率匹配。
+_FUND_FLOW_RANK_CACHE: dict = {}
+_FUND_FLOW_RANK_TTL = 600.0
+_FUND_FLOW_RANK_LOCK = threading.Lock()
+
+
+def _get_fund_flow_rank(rank_func):
+    """获取全市场资金流排行（带 TTL 缓存 + 单飞）。"""
+    key = "今日"
+    now = time.time()
+    cached = _FUND_FLOW_RANK_CACHE.get(key)
+    if cached and (now - cached[0]) < _FUND_FLOW_RANK_TTL:
+        return cached[1]
+    with _FUND_FLOW_RANK_LOCK:
+        now = time.time()
+        cached = _FUND_FLOW_RANK_CACHE.get(key)
+        if cached and (now - cached[0]) < _FUND_FLOW_RANK_TTL:
+            return cached[1]
+        rank = retry_with_backoff(
+            lambda: rank_func(indicator=key),
+            max_retries=1,
+            base_delay=AKSHARE_BASE_DELAY,
+        )
+        # 空结果也缓存（负缓存），避免失败/停牌日反复翻页整个市场。
+        _FUND_FLOW_RANK_CACHE[key] = (now, rank)
+        return rank
+
 
 def get_akshare_capital_flow(
     ticker: Annotated[str, "股票代码"],
@@ -2063,11 +2190,7 @@ def get_akshare_capital_flow(
         try:
             if rank_func is None:
                 raise RuntimeError("当前 AkShare 版本没有资金流排行接口")
-            rank = retry_with_backoff(
-                lambda: rank_func(indicator="今日"),
-                max_retries=1,
-                base_delay=AKSHARE_BASE_DELAY,
-            )
+            rank = _get_fund_flow_rank(rank_func)
             if rank is not None and not rank.empty:
                 code_col = _find_code_column(rank)
                 if code_col:
@@ -2095,7 +2218,9 @@ def get_akshare_capital_flow(
             cutoff = datetime.strptime(str(curr_date)[:10], "%Y-%m-%d").date()
         except ValueError:
             cutoff = None
-        if cutoff is not None and cutoff < datetime.now().date():
+        from tradingagents.timeutil import today_cn
+
+        if cutoff is not None and cutoff < today_cn():
             return (
                 f"No capital flow data found for '{ticker}' "
                 f"before {curr_date} (source only provides current snapshot)"
@@ -2180,6 +2305,7 @@ def get_akshare_capital_flow(
 # 北向资金历史接口一次返回全部历史，进程内缓存 1 小时
 _NORTHBOUND_CACHE = {"ts": 0.0, "df": None}
 _NORTHBOUND_TTL = 3600.0
+_NORTHBOUND_LOCK = threading.Lock()
 
 
 def _load_northbound_history() -> "pd.DataFrame | None":
@@ -2196,22 +2322,31 @@ def _load_northbound_history() -> "pd.DataFrame | None":
     ):
         return cached
 
-    df = retry_with_backoff(
-        lambda: fetch(symbol="北向资金"),
-        max_retries=2,
-        base_delay=AKSHARE_BASE_DELAY,
-    )
-    if df is None or df.empty:
-        return None
+    # 单飞：北向历史一次返回全部数据，并发重复下载既慢又容易触发限流。
+    with _NORTHBOUND_LOCK:
+        now = time.time()
+        cached = _NORTHBOUND_CACHE.get("df")
+        if (
+            cached is not None
+            and (now - _NORTHBOUND_CACHE.get("ts", 0)) < _NORTHBOUND_TTL
+        ):
+            return cached
+        df = retry_with_backoff(
+            lambda: fetch(symbol="北向资金"),
+            max_retries=2,
+            base_delay=AKSHARE_BASE_DELAY,
+        )
+        if df is None or df.empty:
+            return None
 
-    df = df.copy()
-    date_col = next((c for c in ("日期", "date") if c in df.columns), None)
-    if date_col:
-        df["_date"] = pd.to_datetime(df[date_col], errors="coerce")
-        df = df.dropna(subset=["_date"]).sort_values("_date", ascending=False)
-    _NORTHBOUND_CACHE["df"] = df
-    _NORTHBOUND_CACHE["ts"] = now
-    return df
+        df = df.copy()
+        date_col = next((c for c in ("日期", "date") if c in df.columns), None)
+        if date_col:
+            df["_date"] = pd.to_datetime(df[date_col], errors="coerce")
+            df = df.dropna(subset=["_date"]).sort_values("_date", ascending=False)
+        _NORTHBOUND_CACHE["df"] = df
+        _NORTHBOUND_CACHE["ts"] = now
+        return df
 
 
 def get_akshare_northbound_flow(
@@ -2328,9 +2463,13 @@ def get_akshare_dragon_tiger(
         try:
             end_dt = datetime.strptime(str(curr_date)[:10], "%Y-%m-%d")
         except ValueError:
-            end_dt = datetime.now()
+            from tradingagents.timeutil import now_cn
+
+            end_dt = now_cn().replace(tzinfo=None)
     else:
-        end_dt = datetime.now()
+        from tradingagents.timeutil import now_cn
+
+        end_dt = now_cn().replace(tzinfo=None)
     start_dt = end_dt - relativedelta(days=max(1, int(look_back_days)))
     start = start_dt.strftime("%Y%m%d")
     end = end_dt.strftime("%Y%m%d")

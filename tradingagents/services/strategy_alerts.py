@@ -26,17 +26,22 @@ def build_strategy_alerts(
     end_date: str | None = None,
     strategy_keys: list[str] | None = None,
     only_triggered: bool = True,
+    owner: str | None = "",
 ) -> dict[str, Any]:
     """扫描自选股并返回触发预警。
 
     ``tickers`` 为空时读取本地自选股；``only_triggered`` 为 True 时
     只保留至少触发一个策略的标的。
+
+    ``owner``：自选股归属。默认 ``""``（默认账户）；传 ``None`` 表示
+    **所有用户**的自选股（仅管理员/系统级任务可用）。这里默认不带
+    ``None``，避免普通用户看到别人的自选股。
     """
     from tradingagents.storage.watchlist_store import list_watchlist
     from tradingagents.strategies.scanner import scan_watchlist
 
     if tickers is None:
-        watch_items = list_watchlist(None)
+        watch_items = list_watchlist(owner)
     else:
         watch_items = [{"ticker": ticker, "name": ""} for ticker in tickers if ticker]
 
@@ -166,11 +171,14 @@ def send_strategy_alerts(
     strategy_keys: list[str] | None = None,
     only_triggered: bool = True,
     notify_empty: bool = False,
+    owner: str | None = "",
 ) -> dict[str, Any]:
     """扫描并推送预警到已配置的 Webhook 渠道。
 
     默认在没有任何触发信号时不推送，避免定时任务产生噪音；
     需要“无信号也通知”时可传 ``notify_empty=True``。
+
+    ``owner`` 语义同 :func:`build_strategy_alerts`（默认只扫默认账户）。
     """
     from tradingagents.notify import send_notification
 
@@ -179,6 +187,7 @@ def send_strategy_alerts(
         end_date=end_date,
         strategy_keys=strategy_keys,
         only_triggered=only_triggered,
+        owner=owner,
     )
     if not alerts["items"] and not notify_empty:
         alerts["notify"] = {

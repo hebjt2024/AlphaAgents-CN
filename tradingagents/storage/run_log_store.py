@@ -19,8 +19,10 @@ import sqlite3
 from typing import Any
 
 from .report_store import _connect, init_db
+from .schema import once_per_db
 
 
+@once_per_db
 def _init_run_logs() -> None:
     """确保 run_logs 表存在（可重复调用）。"""
     init_db()

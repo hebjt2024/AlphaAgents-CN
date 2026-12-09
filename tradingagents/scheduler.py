@@ -63,6 +63,7 @@ from tradingagents.dataflows.trade_calendar import (
     previous_cn_trading_day,
 )
 from tradingagents.services.runner import run_analysis
+from tradingagents.timeutil import CN_TZ
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +278,8 @@ def _run_alerts_once() -> None:
     try:
         from tradingagents.services.strategy_alerts import send_strategy_alerts
 
-        result = send_strategy_alerts(only_triggered=True)
+        # 系统级任务：扫描所有用户的自选股（owner=None）
+        result = send_strategy_alerts(only_triggered=True, owner=None)
         notify = result.get("notify") or {}
         channels = [
             name
@@ -363,7 +365,11 @@ def _record_batch_result(today: str, errors: list[str]) -> None:
             else 1
         )
         delay = _retry_delay(attempts)
-        next_retry = datetime.now() + timedelta(seconds=delay)
+        # 重试时间与调度时间都用**中国时间**的 naive 表示（存储里是字符串），
+        # 宿主机是 UTC 时不会偏移 8 小时。
+        next_retry = datetime.now(CN_TZ).replace(tzinfo=None) + timedelta(
+            seconds=delay
+        )
         state["attempts"] = attempts
         state["attempts_date"] = today
         state["last_error"] = "; ".join(errors)[:500]
@@ -504,8 +510,11 @@ def _run_data_sync_once() -> None:
             return
 
         end_date = cn_today_str()
+        from tradingagents.timeutil import CN_TZ
+
+        # 复盘历史窗口用自然日回看 90 天；起点也按中国市场时间计算。
         start_date = (
-            datetime.now() - timedelta(days=90)
+            datetime.now(CN_TZ).replace(tzinfo=None) - timedelta(days=90)
         ).strftime("%Y-%m-%d")
         written = 0
         for ticker in sorted(tickers):
@@ -732,7 +741,12 @@ def _run_daily_batch_if_due(now: datetime | None = None) -> bool:
     """检查每日批次是否到点（到点则执行，含补跑）；返回是否执行。"""
     if not _enabled("SCHEDULE_ENABLED"):
         return False
-    reference = now or datetime.now()
+    from tradingagents.timeutil import CN_TZ
+
+    # 存储的调度时间都是 naive 字符串，这里统一用 naive 中国时间比较，
+    # 避免宿主机是 UTC 时提前/延后 8 小时触发。
+    # 用模块级 ``datetime`` 而不是直接 import，是为了保留测试的 mock 缝。
+    reference = now or datetime.now(CN_TZ).replace(tzinfo=None)
     state = _load_batch_state()
     if not _batch_due(reference, state):
         return False
@@ -766,8 +780,9 @@ def _run_scheduled_jobs() -> None:
             mark_scheduled_failure,
             release_scheduled_claim,
         )
+        from tradingagents.timeutil import CN_TZ
 
-        now = datetime.now()
+        now = datetime.now(CN_TZ).replace(tzinfo=None)
         today = now.strftime("%Y-%m-%d")
         jobs = due_scheduled_jobs(now.strftime("%H:%M"), today)
         if not jobs:

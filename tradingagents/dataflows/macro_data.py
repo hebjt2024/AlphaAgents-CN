@@ -165,7 +165,9 @@ def _month_item(
 
 def _historical_guard(curr_date: str | None) -> dict[str, Any] | None:
     """宏观/两融/轮动/ETF 只有实时快照，历史分析日必须显式拒绝。"""
-    if curr_date and str(curr_date)[:10] != date.today().isoformat():
+    from tradingagents.timeutil import today_cn
+
+    if curr_date and str(curr_date)[:10] != today_cn().isoformat():
         message = "宏观/两融/行业轮动/ETF 仅提供实时数据，无法回溯历史日期"
         return {
             "success": False,
@@ -341,7 +343,9 @@ def get_macro_indicators(curr_date: str | None = None) -> dict[str, Any]:
 
     summary_bits = []
     stale_items = []
-    today = date.today()
+    from tradingagents.timeutil import today_cn
+
+    today = today_cn()
     for item in items:
         try:
             item_date = date.fromisoformat(str(item.get("date") or "")[:10])

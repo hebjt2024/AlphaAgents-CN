@@ -82,7 +82,8 @@ class LimitPriceTests(unittest.TestCase):
         limit_up, _ = limit_prices(10.13, 0.10)
         self.assertAlmostEqual(limit_up, 11.14, places=4)
 
-    def test_buy_at_limit_up_is_not_filled(self):
+    def test_buy_at_limit_up_is_capped_by_queue_ratio(self):
+        """涨停开盘不再"完全买不到"：按排队额度成交（当日成交量 × 排队比例）。"""
         start = date(2025, 1, 1)
         rows = [
             _row(start, 10.0, 10.1, 9.9, 10.0),
@@ -92,6 +93,27 @@ class LimitPriceTests(unittest.TestCase):
         ]
         frame = _frame(rows)
         result = simulate_trades(frame, [1, 0, 0], ticker=TICKER)
+
+        # 成交量 1000 手 → 排队额度 5% = 5000 股
+        self.assertEqual(result.trade_count, 1)
+        self.assertLessEqual(result.trades[0]["shares"], 5000)
+        self.assertEqual(result.rejected_fills, [])
+
+    def test_buy_at_limit_up_is_rejected_when_queue_disabled(self):
+        """关闭排队（limit_queue_ratio=0）时，涨停开盘完全买不到（旧行为）。"""
+        start = date(2025, 1, 1)
+        rows = [
+            _row(start, 10.0, 10.1, 9.9, 10.0),
+            _row(start + timedelta(days=1), 11.0, 11.2, 10.9, 11.0),
+            _row(start + timedelta(days=2), 11.0, 11.1, 10.8, 10.9),
+        ]
+        frame = _frame(rows)
+        result = simulate_trades(
+            frame,
+            [1, 0, 0],
+            ticker=TICKER,
+            rules=ExecutionRules(limit_queue_ratio=0.0),
+        )
 
         self.assertEqual(result.trade_count, 0)
         self.assertEqual(len(result.rejected_fills), 1)
@@ -117,10 +139,10 @@ class LimitPriceTests(unittest.TestCase):
             _row(start + timedelta(days=1), 12.0, 12.1, 11.9, 12.0),
         ]
         frame = _frame(rows)
-        # 创业板 20%：12.00 未触及 12.00 的涨停价？前收 10.00 → 涨停 12.00 → 封板
+        # 创业板 20%：前收 10.00 → 涨停 12.00 → 封板（按排队额度成交）
         growth = simulate_trades(frame, [1, 1], ticker="300750")
-        self.assertEqual(growth.trade_count, 0)
-        self.assertEqual(growth.rejected_fills[0]["reason"], "limit_up")
+        self.assertEqual(growth.trade_count, 1)
+        self.assertLessEqual(growth.trades[0]["shares"], 5000)
 
         # 主板 10%：涨停价 11.00，12.00 的开盘在理论涨停价之上属于异常数据
         # （长期停牌复牌重设参考价），不应按封板处理
@@ -586,9 +608,9 @@ class RunBacktestTests(unittest.TestCase):
             self.assertIn(key, result)
         self.assertEqual(result["effective_sample_size"], result["trade_count"])
 
-    def test_rejected_limit_up_fill_is_reported(self):
+    def test_limit_up_fill_is_capped_by_queue_and_reported(self):
         # 前 21 根 bar 横盘，第 22 根收涨触发均线金叉 → 第 23 根开盘买入；
-        # 第 23 根直接以涨停价开盘 → 买不到，必须被记录为被拒成交。
+        # 第 23 根直接以涨停价开盘 → 只能按排队额度成交（或完全买不到并记录）。
         lines = ["Date,Open,High,Low,Close,Volume"]
         current = date(2025, 1, 1)
         for _ in range(21):
@@ -604,8 +626,15 @@ class RunBacktestTests(unittest.TestCase):
             backtest_module, "route_to_vendor", return_value="\n".join(lines)
         ):
             result = backtest_module.run_backtest("600519", "2025-01-01", "2025-01-23")
-        self.assertTrue(result["rejected_fills"])
-        self.assertEqual(result["rejected_fills"][0]["reason"], "limit_up")
+        trades = result["trades"]
+        rejected = result["rejected_fills"]
+        # 两种结局都必须被如实记录：排队成交（部分）或完全买不到
+        self.assertTrue(trades or rejected)
+        if trades:
+            # 封板买入最多拿到排队额度（当日成交量 1000 手 × 5% = 5000 股）
+            self.assertLessEqual(trades[0]["shares"], 5000)
+        else:
+            self.assertEqual(rejected[0]["reason"], "limit_up")
 
 
 if __name__ == "__main__":

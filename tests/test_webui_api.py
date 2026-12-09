@@ -218,6 +218,68 @@ class MarketApiTests(unittest.TestCase):
         self.assertTrue(data["success"])
         self.assertEqual(data["ticker"], "600519")
 
+    def test_strategy_optimize_endpoint(self):
+        fake = {
+            "success": True,
+            "ticker": "600519",
+            "strategy": {"key": "ma_golden_cross", "name": "均线金叉"},
+            "candidate_count": 12,
+            "best": {"params": {"fast": 5, "slow": 10}},
+            "baseline": {"params": {"fast": 5, "slow": 10}},
+            "warnings": [],
+        }
+        with patch(
+            "tradingagents.services.strategy_backtest.optimize_strategy",
+            return_value=fake,
+        ) as mocked:
+            resp = self.client.post(
+                "/api/strategies/optimize",
+                json={
+                    "ticker": "600519",
+                    "strategy": "ma_golden_cross",
+                    "param_grid": {"fast": [5, 8]},
+                    "horizon": 10,
+                },
+            )
+        data = resp.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["candidate_count"], 12)
+        args = mocked.call_args.args
+        self.assertEqual(args[0], "600519")
+        self.assertEqual(args[1], "ma_golden_cross")
+        self.assertEqual(args[3], {"fast": [5, 8]})
+
+    def test_strategy_walk_forward_endpoint(self):
+        fake = {
+            "success": True,
+            "ticker": "600519",
+            "strategy": {"key": "rsi_reversal", "name": "RSI 超跌反转"},
+            "window_count": 4,
+            "windows": [],
+            "recommended_params": {"window": 14},
+            "aggregate_out_of_sample": {"avg": 0.01},
+            "warnings": [],
+        }
+        with patch(
+            "tradingagents.services.strategy_backtest.walk_forward_strategy",
+            return_value=fake,
+        ) as mocked:
+            resp = self.client.post(
+                "/api/strategies/walk-forward",
+                json={
+                    "ticker": "600519",
+                    "strategy": "rsi_reversal",
+                    "train_bars": 120,
+                    "test_bars": 40,
+                },
+            )
+        data = resp.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["window_count"], 4)
+        args = mocked.call_args.args
+        self.assertEqual(args[5], 120)
+        self.assertEqual(args[6], 40)
+
     def test_strategies_endpoint(self):
         fake = {
             "success": True,
@@ -654,7 +716,7 @@ class MarketApiTests(unittest.TestCase):
         self.assertTrue(data["success"])
         self.assertEqual(data["items"][0]["ticker"], "600519")
         mocked.assert_called_once_with(
-            ["600519", "000001"], None, ["bull_trend"], True
+            ["600519", "000001"], None, ["bull_trend"], True, None
         )
 
     def test_strategy_alerts_notify_endpoint(self):
@@ -676,7 +738,7 @@ class MarketApiTests(unittest.TestCase):
         self.assertTrue(data["success"])
         self.assertEqual(data["notify"]["wecom"]["ok"], True)
         mocked.assert_called_once_with(
-            ["600519"], None, ["bull_trend"], True, False
+            ["600519"], None, ["bull_trend"], True, False, None
         )
 
     def test_config_defaults_endpoint(self):

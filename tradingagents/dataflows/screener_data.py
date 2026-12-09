@@ -22,7 +22,7 @@ from typing import Any
 
 import pandas as pd
 
-from .ashare_rules import is_a_share_code, normalize_code
+from .ashare_rules import is_a_share_code, normalize_code, report_available_date
 
 logger = logging.getLogger(__name__)
 
@@ -149,35 +149,39 @@ def get_universe_snapshot() -> pd.DataFrame:
 
 
 def _recent_report_periods(today: date | None = None, count: int = 6) -> list[str]:
-    current = today or date.today()
-    periods: list[str] = []
-    year, month = current.year, current.month
-    # 从最近一个可能已披露的季末开始，向前取 count 个季度。
-    if month >= 10:
-        start = (year, 9, 30)
-    elif month >= 7:
-        start = (year, 6, 30)
-    elif month >= 4:
-        start = (year, 3, 31)
-    else:
-        start = (year - 1, 12, 31)
-    y, m, d = start
-    for _ in range(count):
-        periods.append(f"{y:04d}{m:02d}{d:02d}")
-        if m == 3:
-            y, m, d = y - 1, 12, 31
-        elif m == 6:
-            m, d = 3, 31
-        elif m == 9:
-            m, d = 6, 30
-        else:
-            m, d = 9, 30
-    return periods
+    """返回**按披露可用性排序**的报告期（最新的已披露期在前）。
+
+    WHY 不用日历季度倒推：按季度倒推会把"尚未披露"的季度排在最前，每次
+    选股都要先白下载一遍全市场业绩报表（内部约 11 页请求），才落到真正
+    可用的报告期。这里按法定披露截止日过滤，**未披露的季度直接排除**——
+    顺带避免把"少数公司提前披露"的数据当成完整报告期使用。
+    """
+    from tradingagents.timeutil import today_cn
+
+    current = today or today_cn()
+    cutoff = current.isoformat()
+    candidates: list[tuple[str, str]] = []
+    for year in (current.year - 2, current.year - 1, current.year):
+        for month, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
+            period = f"{year}{month:02d}{day:02d}"
+            available = report_available_date(period)
+            if not available or available > cutoff:
+                continue
+            candidates.append((available, period))
+    candidates.sort(reverse=True)
+    return [period for _, period in candidates[:count]]
 
 
 def get_financial_snapshot(today: date | None = None) -> pd.DataFrame:
-    """最近一期全市场业绩报表（ROE / 毛利率 / 营收与净利同比等）。"""
-    cache_key = f"financials:{(today or date.today()).isoformat()}"
+    """最近一期全市场业绩报表（ROE / 毛利率 / 营收与净利同比等）。
+
+    ``today`` 非空时按**公告日**过滤：业绩报表可能提前被接口放出，
+    历史选股/回测不能使用分析日之后才公告的数据。
+    """
+    from tradingagents.timeutil import today_cn
+
+    today = today or today_cn()
+    cache_key = f"financials:{today.isoformat()}"
     cached = _cached(cache_key, _FINANCIAL_TTL)
     if cached is not None:
         return cached
@@ -212,6 +216,27 @@ def get_financial_snapshot(today: date | None = None) -> pd.DataFrame:
                     frame[column] = _num(frame[column])
             frame = frame[frame["code"].map(is_a_share_code)]
             frame = frame.drop_duplicates(subset=["code"], keep="last").reset_index(drop=True)
+            if "announce_date" in frame.columns:
+                from tradingagents.timeutil import today_cn
+
+                announced = pd.to_datetime(
+                    frame["announce_date"], errors="coerce"
+                )
+                historical = today < today_cn()
+                if historical:
+                    # 历史选股：只保留分析日之前已公告的财报；公告日缺失的
+                    # 行无法证明"当时已披露"，一并剔除并显式告警。
+                    unknown = announced.isna()
+                    if bool(unknown.any()):
+                        warnings.append(
+                            f"{int(unknown.sum())} 只标的缺少公告日，历史选股已剔除"
+                        )
+                    frame = frame[(~unknown) & (announced.dt.date <= today)]
+                else:
+                    # 实时选股：只剔除明确晚于今天的公告（接口偶有前置数据）。
+                    frame = frame[
+                        announced.isna() | (announced.dt.date <= today)
+                    ]
             frame.attrs["warnings"] = warnings
             return _store(cache_key, frame)
         raise ValueError("最近 6 个报告期均无业绩数据")
@@ -271,13 +296,18 @@ def get_fund_flow_snapshot(indicator: str = "今日") -> pd.DataFrame:
         )
         if not code_column:
             raise ValueError("资金流排行缺少代码列")
+        # 字段缺失时必须保留 NaN，而不是 0.0：0.0 会被因子覆盖度误判为
+        # "已覆盖且全体中性"，把"没有数据"伪装成"资金面没有分化"。
+        empty = pd.Series(float("nan"), index=frame.index, dtype=float)
         result = pd.DataFrame(
             {
                 "code": _codes(frame[code_column]),
-                "main_net_ratio": _num(frame[net_column]) if net_column else 0.0,
+                "main_net_ratio": _num(frame[net_column])
+                if net_column
+                else empty,
                 "main_net_amount": _num(frame[amount_column])
                 if amount_column
-                else 0.0,
+                else empty,
             }
         )
         result = result[result["code"].map(is_a_share_code)]

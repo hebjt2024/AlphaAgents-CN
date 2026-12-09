@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -166,7 +166,9 @@ def _freshness(last_date: str) -> list[dict[str, Any]]:
         last = datetime.strptime(str(last_date)[:10], "%Y-%m-%d").date()
     except ValueError:
         return issues
-    today = date.today()
+    from tradingagents.timeutil import today_cn
+
+    today = today_cn()
     # 周末回退到周五；法定节假日不做精确判断，避免质量检查依赖交易日历网络。
     expected = today
     while expected.weekday() >= 5:
@@ -200,10 +202,12 @@ def quality_report(
 ) -> dict[str, Any]:
     """检查某标的本地行情的覆盖、新鲜度与内部一致性。"""
     code = str(ticker or "").strip()
+    from tradingagents.timeutil import today_cn
+
     if start_date is None:
-        start_date = (date.today() - timedelta(days=365 * 3)).isoformat()
+        start_date = (today_cn() - timedelta(days=365 * 3)).isoformat()
     if end_date is None:
-        end_date = date.today().isoformat()
+        end_date = today_cn().isoformat()
     frame = load_daily_bars(code, start_date, end_date, adjust=adjust)
     report = check_frame(frame)
     cov = coverage(code, adjust=adjust)

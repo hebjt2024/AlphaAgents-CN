@@ -45,6 +45,34 @@ class WeekdayFallbackTests(unittest.TestCase):
         self.assertTrue(trade_calendar.is_cn_trading_day("2024-01-08"))
 
 
+class PersistenceTests(unittest.TestCase):
+    def test_calendar_roundtrip_on_disk(self):
+        """日历应落盘并能在新进程中恢复（避免每次重启都联网）。"""
+        import tempfile
+        import time
+        from pathlib import Path
+
+        saved = (
+            trade_calendar._CALENDAR_FILE,
+            trade_calendar._cached_dates,
+            trade_calendar._cache_ts,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                trade_calendar._CALENDAR_FILE = str(Path(tmp) / "cal.json")
+                trade_calendar._persist_to_disk(TRADING_DAYS, time.time())
+                trade_calendar._cached_dates = None
+                trade_calendar._cache_ts = 0.0
+                trade_calendar._restore_from_disk()
+                self.assertEqual(trade_calendar._cached_dates, TRADING_DAYS)
+        finally:
+            (
+                trade_calendar._CALENDAR_FILE,
+                trade_calendar._cached_dates,
+                trade_calendar._cache_ts,
+            ) = saved
+
+
 class ValidateDateTests(unittest.TestCase):
     def setUp(self):
         self._patcher = patch.object(

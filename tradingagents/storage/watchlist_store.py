@@ -11,8 +11,10 @@ from datetime import datetime
 from typing import Any
 
 from .report_store import _connect, init_db
+from .schema import once_per_db
 
 
+@once_per_db
 def _init_watchlist() -> None:
     init_db()
     with _connect() as conn:

@@ -37,6 +37,7 @@ from tradingagents.dataflows.screener_data import (
     get_universe_snapshot,
 )
 from tradingagents.storage import save_screener_run
+from tradingagents.timeutil import today_cn
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,34 @@ def _board(code: str) -> str:
     if code.startswith(("4", "8", "920")):
         return "bse"
     return "main"
+
+
+def _board_series(codes: pd.Series) -> pd.Series:
+    """向量化板块判定（避免对全市场逐行调用 ``_board``）。"""
+    text = codes.fillna("").astype(str)
+    board = pd.Series("main", index=codes.index, dtype=object)
+    board[text.str.startswith("30")] = "gem"
+    board[text.str.startswith("68")] = "star"
+    board[text.str.startswith(("4", "8", "920"))] = "bse"
+    return board
+
+
+def _limit_pct_series(codes: pd.Series, names: pd.Series | None = None) -> pd.Series:
+    """向量化涨跌停比例（与 ``ashare_rules.price_limit_pct`` 同口径）。
+
+    WHY 不只逐行调用 ``price_limit_pct``：选股要对 4000~5000 行做过滤，
+    逐行 ``normalize_code`` + 字符串判断是整次运行的主要 CPU 成本之一。
+    """
+    text = codes.fillna("").astype(str)
+    pct = pd.Series(0.10, index=codes.index, dtype=float)
+    growth = text.str.startswith(("688", "689", "300", "301"))
+    bse = text.str.startswith(("4", "8", "920"))
+    pct[growth] = 0.20
+    pct[bse] = 0.30
+    if names is not None:
+        st = names.fillna("").astype(str).map(is_st)
+        pct[st & ~growth & ~bse] = 0.05
+    return pct
 
 
 def _rank_score(series: pd.Series, higher_better: bool = True) -> pd.Series:
@@ -314,17 +343,16 @@ def _apply_filters(
         pe = pd.to_numeric(_col(filtered, "pe_ttm"), errors="coerce")
         filtered = filtered[pe > 0]
     if params.get("exclude_limit", True):
-        def _near_limit(row: pd.Series) -> bool:
-            change = row.get("change_pct")
-            if change is None or pd.isna(change):
-                return False
-            limit = price_limit_pct(str(row.get("code") or ""), str(row.get("name") or "")) * 100
-            return (
-                float(change) >= limit - 0.3
-                or float(change) <= -limit + 0.3
+        # 向量化：全市场逐行 apply 是选股的主要 CPU 成本之一。
+        change = pd.to_numeric(_col(filtered, "change_pct"), errors="coerce")
+        limit = (
+            _limit_pct_series(
+                _col(filtered, "code"), _col(filtered, "name")
             )
-
-        filtered = filtered[~filtered.apply(_near_limit, axis=1)]
+            * 100
+        )
+        near_limit = (change >= limit - 0.3) | (change <= -limit + 0.3)
+        filtered = filtered[~near_limit.fillna(False)]
     counts["after_st_limit"] = len(filtered)
 
     min_amount = float(params.get("min_amount_yi") or 0) * 1e8
@@ -346,9 +374,7 @@ def _apply_filters(
     boards = params.get("boards") or []
     if boards and "all" not in boards:
         allowed = {str(board) for board in boards}
-        filtered = filtered[
-            filtered["code"].map(lambda code: _board(code) in allowed)
-        ]
+        filtered = filtered[_board_series(_col(filtered, "code")).isin(allowed)]
     counts["after_board"] = len(filtered)
     return filtered, counts
 
@@ -375,6 +401,12 @@ def run_screener(
     top = max(1, min(int(top), 200))
     snapshot = get_universe_snapshot()
     warnings: list[str] = list(snapshot.attrs.get("warnings") or [])
+    current_day = today_cn()
+    if today is not None and today != current_day:
+        warnings.append(
+            f"历史选股不支持 point-in-time 快照：价格/估值/动量仍为当前值"
+            f"（{current_day.isoformat()}），财务数据已按公告日过滤"
+        )
     if snapshot.empty:
         return {
             "success": False,
@@ -424,7 +456,7 @@ def run_screener(
         if save:
             try:
                 run_id = save_screener_run(
-                    style, params, summary, [], (today or date.today()).isoformat()
+                    style, params, summary, [], (today or current_day).isoformat()
                 )
             except Exception as exc:
                 warnings.append(f"选股结果归档失败：{exc}")
@@ -451,12 +483,16 @@ def run_screener(
         filtered[f"score_{factor}"] = factors[factor]
 
     filtered["board"] = filtered["code"].map(_board)
-    filtered["flags"] = filtered.apply(lambda row: _flags(row, params), axis=1)
-    filtered["reasons"] = filtered.apply(_reason, axis=1)
     filtered_count = len(filtered)
+    # 覆盖率必须在截断前计算：它描述的是整个候选池，而不是 Top-N。
+    avg_coverage = float(filtered["coverage"].mean()) if len(filtered) else 0.0
     filtered = filtered.sort_values(
         ["score", "amount"], ascending=[False, False]
-    ).head(top)
+    ).head(top).copy()
+    # flags / reasons 只对最终展示的 ≤200 行计算，避免在全市场上做
+    # 两次 Python 级 apply（实测约 0.4s）。
+    filtered["flags"] = filtered.apply(lambda row: _flags(row, params), axis=1)
+    filtered["reasons"] = filtered.apply(_reason, axis=1)
 
     items: list[dict[str, Any]] = []
     for rank, (_, row) in enumerate(filtered.iterrows(), start=1):
@@ -493,7 +529,6 @@ def run_screener(
             }
         )
 
-    avg_coverage = float(filtered["coverage"].mean()) if len(filtered) else 0.0
     summary = {
         "universe": len(snapshot),
         "after_filters": filtered_count,
@@ -511,7 +546,7 @@ def run_screener(
         },
         "warnings": warnings,
     }
-    run_date = (today or date.today()).isoformat()
+    run_date = (today or current_day).isoformat()
     run_id = None
     if save:
         try:

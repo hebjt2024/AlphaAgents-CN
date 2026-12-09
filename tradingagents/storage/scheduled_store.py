@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .report_store import _connect, init_db
+from .schema import once_per_db
 
 # 允许追加到 scheduled_jobs 表的列（幂等迁移）
 _SCHEDULED_COLUMN_MIGRATIONS: dict[str, str] = {
@@ -45,6 +46,7 @@ def _ensure_columns(conn, table: str, columns: dict[str, str]) -> None:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+@once_per_db
 def _init_scheduled() -> None:
     init_db()
     with _connect() as conn:

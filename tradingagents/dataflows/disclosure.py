@@ -133,7 +133,9 @@ def _cutoff(curr_date: str | None) -> date:
             return datetime.strptime(str(curr_date)[:10], "%Y-%m-%d").date()
         except ValueError:
             pass
-    return date.today()
+    from tradingagents.timeutil import today_cn
+
+    return today_cn()
 
 
 def _invalid(ticker: str, message: str) -> dict[str, Any]:

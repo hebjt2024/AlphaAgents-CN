@@ -81,7 +81,7 @@ from tradingagents.storage import (
     list_briefings,
     list_jobs,
     list_paper_accounts,
-    list_reports,
+    list_report_summaries,
     list_scheduled_jobs,
     list_watchlist,
     load_paper_state,
@@ -92,6 +92,7 @@ from tradingagents.storage import (
     update_scheduled_job,
 )
 from tradingagents.strategies import DEFAULT_STRATEGY_KEYS, STRATEGY_META
+from tradingagents.timeutil import now_cn
 from webui.backend.api_config import ApiConfig, load_config
 from webui.backend.errors import (
     ApiError,
@@ -250,13 +251,47 @@ analysis_cancel_event = threading.Event()
 # ============================================================================
 
 #: 分析任务的并发 worker 数（每个 worker 跑一次完整的多智能体分析）。
-ANALYSIS_WORKERS = int(os.getenv("WEBUI_ANALYSIS_WORKERS", "1"))
+#:
+#: WHY 固定为 1：TradingAgents 的数据源配置、记忆与 ``ANALYSIS_LOCK`` 都是
+#: **进程级全局状态**，多 worker 并发会互相覆盖；当前实现下多 worker 并不
+#: 真正并发（锁仍是全局的），只会让人误以为可以并行跑。真正需要并发时，
+#: 应先做"按配置分域 + 运行状态落到任务库"的改造，而不是直接调大这个数。
+#: 环境变量仍被读取，仅为识别"用户以为并发了"的误配并给出提示。
+_REQUESTED_ANALYSIS_WORKERS = int(os.getenv("WEBUI_ANALYSIS_WORKERS", "1") or 1)
+ANALYSIS_WORKERS = 1
+if _REQUESTED_ANALYSIS_WORKERS > 1:
+    logging.getLogger(__name__).warning(
+        "WEBUI_ANALYSIS_WORKERS=%s 已被忽略：当前实现下分析任务全局串行，"
+        "多 worker 不会真正并发。",
+        _REQUESTED_ANALYSIS_WORKERS,
+    )
 
 #: 允许同时处于运行 + 排队状态的分析任务数上限。
 MAX_PENDING_ANALYSES = int(os.getenv("WEBUI_MAX_PENDING_ANALYSES", "3"))
 
 #: 模拟盘状态是"读-改-写"的 JSON 快照，必须串行化，避免两个请求互相覆盖。
 PAPER_STATE_LOCK = threading.Lock()
+
+
+def _persist_job_state(func, *args, **kwargs) -> bool:
+    """写任务状态（running / completed / failed）。
+
+    WHY 不能静默失败：写库失败时任务会永远停在 ``queued``，接口与前端
+    都看不到结果，用户以为"分析丢了"。这里做有限重试，仍失败则记录
+    日志并把结果返回给调用方，由接口如实告知"结果未能落库"。
+    """
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            func(*args, **kwargs)
+            return True
+        except Exception as exc:  # noqa: BLE001 - 状态写库失败不应中断分析
+            last_error = exc
+            time.sleep(0.2 * (attempt + 1))
+    logging.getLogger(__name__).warning(
+        "任务状态持久化失败（%s）：%s", getattr(func, "__name__", func), last_error
+    )
+    return False
 
 
 # ============================================================================
@@ -365,6 +400,32 @@ class StrategyAlertNotifyRequest(BaseModel):
     strategies: list[str] | None = None
     only_triggered: bool = True
     notify_empty: bool = False
+
+
+class StrategyOptimizeRequest(BaseModel):
+    """策略参数网格寻优请求。"""
+
+    ticker: str = Field(..., min_length=1, max_length=20)
+    strategy: str = Field(..., min_length=1)
+    end_date: str | None = None
+    param_grid: dict[str, list[Any]] | None = None
+    days: int | None = Field(default=None, ge=60, le=400)
+    horizon: int = Field(default=10, ge=1, le=60)
+    max_candidates: int = Field(default=50, ge=1, le=200)
+
+
+class StrategyWalkForwardRequest(BaseModel):
+    """策略 Walk-forward 请求。"""
+
+    ticker: str = Field(..., min_length=1, max_length=20)
+    strategy: str = Field(..., min_length=1)
+    end_date: str | None = None
+    param_grid: dict[str, list[Any]] | None = None
+    days: int | None = Field(default=None, ge=60, le=400)
+    train_bars: int = Field(default=120, ge=60, le=1000)
+    test_bars: int = Field(default=40, ge=10, le=500)
+    step_bars: int | None = Field(default=None, ge=1, le=500)
+    horizon: int = Field(default=10, ge=1, le=60)
 
 
 class MarketReviewNotifyRequest(BaseModel):
@@ -1069,10 +1130,7 @@ def run_analysis_sync(
 
     ANALYSIS_LOCK.acquire()
     try:
-        try:
-            mark_job_running(job_id)
-        except Exception:
-            pass
+        job_state_persisted = _persist_job_state(mark_job_running, job_id)
         analysis_status = {
             "running": True,
             "company": request.company,
@@ -1276,13 +1334,27 @@ def run_analysis_sync(
                         })
                         prev_report_values[field] = cur_val
 
-        final_state, decision = ta.stream_analysis(
-            request.company,
-            request.date,
-            request.horizon,
-            on_chunk=on_chunk,
-            cancel_event=active_cancel_event,
+        # 数据溯源：采集本次分析实际用到的数据源（工具调用 + 行情取数）。
+        # 与 runner 路径共用同一个采集器，报告里能回溯"数字来自哪次取数"。
+        from tradingagents.services.provenance import (
+            render_markdown,
+            start_run,
+            stop_run,
         )
+
+        start_run()
+        try:
+            final_state, decision = ta.stream_analysis(
+                request.company,
+                request.date,
+                request.horizon,
+                on_chunk=on_chunk,
+                cancel_event=active_cancel_event,
+            )
+        finally:
+            provenance_entries = stop_run()
+        if isinstance(final_state, dict):
+            final_state["data_provenance"] = provenance_entries
 
         from tradingagents.services.decision_plan import (
             build_decision_plan,
@@ -1458,6 +1530,9 @@ def run_analysis_sync(
         }
         if position_advice:
             reports["position_advice"] = position_advice["markdown"]
+        provenance_markdown = render_markdown(provenance_entries)
+        if provenance_markdown:
+            reports["data_provenance"] = provenance_markdown
 
         report_id = None
         if not active_cancel_event.is_set():
@@ -1492,6 +1567,7 @@ def run_analysis_sync(
                         "plain_summary": plain_summary,
                         # 白话版：让报告中心回读也能拿到，与即时渲染/调度落库保持一致
                         "decision_text_plain": decision_text_plain,
+                        "data_provenance": provenance_entries,
                     },
                 )
             except ApiError:
@@ -1528,14 +1604,13 @@ def run_analysis_sync(
             "plain_summary": plain_summary,
             "cancelled": cancelled,
         }
-        try:
-            finish_job(
-                job_id,
-                complete_data,
-                status="cancelled" if cancelled else "completed",
-            )
-        except Exception:
-            pass
+        # 结果是否成功落库：失败时前端需要提示"结果未持久化"
+        complete_data["job_state_persisted"] = _persist_job_state(
+            finish_job,
+            job_id,
+            complete_data,
+            status="cancelled" if cancelled else "completed",
+        )
         emit({
             "type": "analysis_complete",
             "data": complete_data,
@@ -1563,10 +1638,7 @@ def run_analysis_sync(
         else:
             error_msg = f"{type(e).__name__}: {err_text}"
         traceback_str = traceback.format_exc()
-        try:
-            fail_job(job_id, error_msg)
-        except Exception:
-            pass
+        _persist_job_state(fail_job, job_id, error_msg)
         emit({
             "type": "error",
             "data": {
@@ -1767,12 +1839,14 @@ async def api_auth_change_password(
     )
 
     username = user.get("username")
-    if username in ("local", "api-key") or not authenticate(
-        username, payload.old_password
-    ):
+    # PBKDF2（26 万次迭代）是纯 CPU 工作，留在事件循环里会卡住全部请求。
+    verified = username not in ("local", "api-key") and await run_in_threadpool(
+        authenticate, username, payload.old_password
+    )
+    if not verified:
         raise AuthError("原密码不正确")
-    update_user(username, password=payload.new_password)
-    revoke_user_sessions(username)
+    await run_in_threadpool(update_user, username, password=payload.new_password)
+    await run_in_threadpool(revoke_user_sessions, username)
     audit_log(
         username=username,
         role=user.get("role"),
@@ -2195,7 +2269,8 @@ async def api_delete_job(job_id: str, user: dict = Depends(current_user)):
 )
 async def api_list_watchlist(user: dict = Depends(current_user)):
     owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
-    return {"success": True, "items": list_watchlist(owner)}
+    items = await run_in_threadpool(list_watchlist, owner)
+    return {"success": True, "items": items}
 
 
 @api_router.post(
@@ -2208,7 +2283,9 @@ async def api_add_watch(
     request: WatchRequest, user: dict = Depends(current_user)
 ):
     owner = "" if _is_admin_user(user) else (user or {}).get("username") or ""
-    item = add_watch(request.ticker, request.name, owner)
+    item = await run_in_threadpool(
+        add_watch, request.ticker, request.name, owner
+    )
     return {"success": True, "item": item}
 
 
@@ -2222,7 +2299,7 @@ async def api_remove_watch(
     ticker: str, user: dict = Depends(current_user)
 ):
     owner = "" if _is_admin_user(user) else (user or {}).get("username") or ""
-    removed = remove_watch(ticker, owner)
+    removed = await run_in_threadpool(remove_watch, ticker, owner)
     if not removed:
         return error_payload("自选股不存在", code="not_found")
     return {"success": True, "message": "已删除"}
@@ -2230,7 +2307,9 @@ async def api_remove_watch(
 
 @api_router.post("/intent", tags=["分析"], summary="解析自然语言选股意图")
 async def api_parse_intent(request: IntentRequest):
-    return {"success": True, "intent": parse_intent(request.query)}
+    # 意图解析会触发 AkShare 名称表加载（首次可达数秒），必须离开事件循环。
+    intent = await run_in_threadpool(parse_intent, request.query)
+    return {"success": True, "intent": intent}
 
 
 def _resolve_stock_name(ticker: str) -> str:
@@ -2246,6 +2325,11 @@ def _resolve_stock_name(ticker: str) -> str:
 @api_router.post("/backtest", tags=["策略"], summary="运行经典策略回测")
 async def api_backtest(request: BacktestRequest):
     try:
+        # 名称解析可能触发名称表加载；必须在工作线程完成，不能作为
+        # run_in_threadpool 的实参在事件循环里求值。
+        stock_name = await run_in_threadpool(
+            _resolve_stock_name, request.ticker
+        )
         result = await run_in_threadpool(
             run_backtest,
             ticker=request.ticker,
@@ -2259,13 +2343,30 @@ async def api_backtest(request: BacktestRequest):
             stamp_duty_rate=request.stamp_duty_rate,
             slippage_rate=request.slippage_rate,
             # 名称决定 ST/*ST 的 5% 涨跌停，不传会让 ST 股按主板 10% 计算
-            stock_name=_resolve_stock_name(request.ticker),
+            stock_name=stock_name,
         )
         return {"success": True, "result": result}
     except ApiError:
         raise
     except Exception as exc:
         return error_payload(safe_exception_message(exc))
+
+
+def _kline_items(frame) -> list[dict]:
+    """把行情 DataFrame 转成前端 K 线结构（在工作者线程执行）。"""
+    items: list[dict] = []
+    for _, row in frame.iterrows():
+        items.append(
+            {
+                "date": row["Date"].strftime("%Y-%m-%d"),
+                "open": float(row.get("Open", row["Close"])),
+                "high": float(row.get("High", row["Close"])),
+                "low": float(row.get("Low", row["Close"])),
+                "close": float(row["Close"]),
+                "volume": float(row.get("Volume", 0) or 0),
+            }
+        )
+    return items
 
 
 @api_router.get("/market/kline", tags=["市场"], summary="查询 K 线数据")
@@ -2295,14 +2396,18 @@ async def api_kline(
         }
         key = (range or "6m").lower()
         days = range_days.get(key, 183)
-        end = datetime.now()
+        # 用 naive 的中国时间：请求里的 end_date 解析结果也是 naive，
+        # 混用 aware/naive 会抛 TypeError。
+        end = now_cn().replace(tzinfo=None)
         if end_date:
             try:
                 parsed = datetime.strptime(str(end_date)[:10], "%Y-%m-%d")
-                if parsed <= end:
-                    end = parsed
             except ValueError:
-                pass
+                return error_payload(
+                    "end_date 格式必须为 YYYY-MM-DD", code="bad_request"
+                )
+            if parsed <= end:
+                end = parsed
         start = end - timedelta(days=days)
         # 行情抓取为阻塞 IO，放入线程池，避免阻塞 FastAPI 事件循环
         frame = await run_in_threadpool(
@@ -2314,18 +2419,9 @@ async def api_kline(
         if limit:
             frame = frame.tail(max(20, min(int(limit), 6000)))
 
-        items = []
-        for _, row in frame.iterrows():
-            items.append(
-                {
-                    "date": row["Date"].strftime("%Y-%m-%d"),
-                    "open": float(row.get("Open", row["Close"])),
-                    "high": float(row.get("High", row["Close"])),
-                    "low": float(row.get("Low", row["Close"])),
-                    "close": float(row["Close"]),
-                    "volume": float(row.get("Volume", 0) or 0),
-                }
-            )
+        # iterrows + 逐行 float 转换在 "all"（约 7300 行）时是几十毫秒的
+        # 纯事件循环时间；连同取数一起放到工作者线程。
+        items = await run_in_threadpool(_kline_items, frame)
         return {
             "success": True,
             "ticker": ticker,
@@ -2425,12 +2521,77 @@ async def api_strategy_backtest(
             run_strategy_backtest,
         )
 
+        # ST 的 5% 涨跌停依赖名称；名称解析可能联网，必须离开事件循环。
+        stock_name = await run_in_threadpool(_resolve_stock_name, ticker)
         return await run_in_threadpool(
             run_strategy_backtest,
             ticker,
             end_date,
             _parse_strategy_keys(strategies),
             days,
+            stock_name,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.post(
+    "/strategies/optimize",
+    tags=["策略"],
+    summary="对可调策略做参数网格寻优（样本内选择 + 样本外留出确认）",
+)
+async def api_strategy_optimize(request: StrategyOptimizeRequest):
+    """参数寻优：在样本内网格搜索，样本外只做一次留出确认。"""
+    try:
+        from tradingagents.services.strategy_backtest import optimize_strategy
+
+        stock_name = await run_in_threadpool(
+            _resolve_stock_name, request.ticker
+        )
+        return await run_in_threadpool(
+            optimize_strategy,
+            request.ticker,
+            request.strategy,
+            request.end_date,
+            request.param_grid,
+            request.days,
+            request.horizon,
+            request.max_candidates,
+            stock_name,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.post(
+    "/strategies/walk-forward",
+    tags=["策略"],
+    summary="对可调策略做滚动 Walk-forward 验证",
+)
+async def api_strategy_walk_forward(request: StrategyWalkForwardRequest):
+    """滚动选参 → 测试段验证，并拼接各测试段净值。"""
+    try:
+        from tradingagents.services.strategy_backtest import walk_forward_strategy
+
+        stock_name = await run_in_threadpool(
+            _resolve_stock_name, request.ticker
+        )
+        return await run_in_threadpool(
+            walk_forward_strategy,
+            request.ticker,
+            request.strategy,
+            request.end_date,
+            request.param_grid,
+            request.days,
+            request.train_bars,
+            request.test_bars,
+            request.step_bars,
+            request.horizon,
+            stock_name,
         )
     except ApiError:
         raise
@@ -2464,12 +2625,14 @@ async def api_strategies(
 async def api_strategies_watchlist(
     end_date: str | None = None,
     strategies: str | None = None,
+    user: dict = Depends(current_user),
 ):
-    """扫描自选股的策略共识。"""
+    """扫描自选股的策略共识（只扫当前用户自己的自选股）。"""
     try:
         from tradingagents.strategies.scanner import scan_watchlist
 
-        items = list_watchlist()
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        items = await run_in_threadpool(list_watchlist, owner)
         tickers = [item["ticker"] for item in items]
         results = await run_in_threadpool(
             scan_watchlist,
@@ -2490,19 +2653,27 @@ async def api_strategy_alerts(
     strategies: str | None = None,
     tickers: str | None = None,
     only_triggered: bool = True,
+    user: dict = Depends(current_user),
 ):
-    """扫描自选股并返回触发型策略预警。"""
+    """扫描自选股并返回触发型策略预警。
+
+    WHY 必须带 ``current_user``：这个接口此前没有鉴权依赖，内部又用
+    "不过滤 owner" 读取自选股，多用户模式下会把**别人**的自选股扫描结果
+    返回给调用方（越权）。现在按当前用户过滤，管理员才可见全部。
+    """
     try:
         from tradingagents.services.strategy_alerts import (
             build_strategy_alerts,
         )
 
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
         return await run_in_threadpool(
             build_strategy_alerts,
             _parse_tickers(tickers),
             end_date,
             _parse_strategy_keys(strategies),
             only_triggered,
+            owner,
         )
     except ApiError:
         raise
@@ -2511,13 +2682,17 @@ async def api_strategy_alerts(
 
 
 @api_router.post("/strategy-alerts/notify", tags=["策略"], summary="推送策略预警到 Webhook")
-async def api_strategy_alerts_notify(request: StrategyAlertNotifyRequest):
-    """扫描自选股并推送到已配置的 Webhook 渠道。"""
+async def api_strategy_alerts_notify(
+    request: StrategyAlertNotifyRequest,
+    user: dict = Depends(current_user),
+):
+    """扫描自选股并推送到已配置的 Webhook 渠道（按当前用户过滤自选股）。"""
     try:
         from tradingagents.services.strategy_alerts import (
             send_strategy_alerts,
         )
 
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
         return await run_in_threadpool(
             send_strategy_alerts,
             request.tickers,
@@ -2525,6 +2700,7 @@ async def api_strategy_alerts_notify(request: StrategyAlertNotifyRequest):
             request.strategies,
             request.only_triggered,
             request.notify_empty,
+            owner,
         )
     except ApiError:
         raise
@@ -2884,11 +3060,12 @@ async def api_settings_status():
     response_model=SchedulerStatusResponse,
 )
 async def api_scheduler_status():
+    jobs = await run_in_threadpool(list_scheduled_jobs)
     return {
         "enabled": os.getenv("SCHEDULE_ENABLED", "0"),
         "time": os.getenv("SCHEDULE_TIME", "18:00"),
         "stocks": os.getenv("SCHEDULE_STOCKS", ""),
-        "scheduled_jobs": len(list_scheduled_jobs()),
+        "scheduled_jobs": len(jobs),
     }
 
 
@@ -2899,13 +3076,15 @@ async def api_scheduler_status():
     response_model=ItemListResponse,
 )
 async def api_list_scheduled():
-    return {"success": True, "items": list_scheduled_jobs()}
+    items = await run_in_threadpool(list_scheduled_jobs)
+    return {"success": True, "items": items}
 
 
 @api_router.post("/scheduled", tags=["任务"], summary="新增定时任务")
 async def api_add_scheduled(request: ScheduledJobRequest):
     try:
-        item = add_scheduled_job(
+        item = await run_in_threadpool(
+            add_scheduled_job,
             request.ticker,
             request.name,
             request.schedule_time,
@@ -2922,7 +3101,8 @@ async def api_update_scheduled(
     job_id: int, request: ScheduledJobUpdateRequest
 ):
     try:
-        item = update_scheduled_job(
+        item = await run_in_threadpool(
+            update_scheduled_job,
             job_id,
             name=request.name,
             schedule_time=request.schedule_time,
@@ -2944,7 +3124,7 @@ async def api_update_scheduled(
     response_model=SuccessMessageResponse,
 )
 async def api_delete_scheduled(job_id: int):
-    removed = delete_scheduled_job(job_id)
+    removed = await run_in_threadpool(delete_scheduled_job, job_id)
     if not removed:
         return error_payload("定时任务不存在", code="not_found")
     return {"success": True, "message": "已删除"}
@@ -2977,20 +3157,22 @@ async def api_list_reports(
     offset: int = 0,
     user: dict = Depends(current_user),
 ):
-    return {
-        "success": True,
-        "reports": list_reports(
-            ticker=ticker,
-            limit=limit,
-            offset=offset,
-            owner=_report_owner(user),
-        ),
-    }
+    # 列表只取元信息：避免每个请求解析最多 200 条完整报告 JSON。
+    reports = await run_in_threadpool(
+        list_report_summaries,
+        ticker=ticker,
+        limit=limit,
+        offset=offset,
+        owner=_report_owner(user),
+    )
+    return {"success": True, "reports": reports}
 
 
 @api_router.get("/reports/{report_id}", tags=["报告"], summary="查询分析报告详情")
 async def api_get_report(report_id: int, user: dict = Depends(current_user)):
-    report = get_report(report_id, owner=_report_owner(user))
+    report = await run_in_threadpool(
+        get_report, report_id, owner=_report_owner(user)
+    )
     if not report:
         return error_payload("报告不存在", code="not_found")
     return {"success": True, "report": report}
@@ -4173,8 +4355,8 @@ async def api_screener(
     try:
         from tradingagents.services.screener import run_screener
 
-        result = await run_in_threadpool(
-            run_screener,
+        # 与 POST 路径共用同一套参数归一化，避免两处默认值/裁剪逻辑漂移。
+        request = ScreenerRequest(
             top=max(1, min(int(top), 200)),
             style=style,
             min_amount_yi=max(0.0, float(min_amount_yi)),
@@ -4187,6 +4369,9 @@ async def api_screener(
             include_fund_flow=bool(include_fund_flow),
             industry_neutral=bool(industry_neutral),
             save=bool(save),
+        )
+        result = await run_in_threadpool(
+            run_screener, **_screener_kwargs(request)
         )
         return {**result}
     except ApiError:
@@ -4357,37 +4542,40 @@ async def api_data_sync(request: DataSyncRequest):
         if len(tickers) > 50:
             return error_payload("一次最多同步 50 只标的", code="bad_request")
 
-        end_date = request.end_date or datetime.now().strftime("%Y-%m-%d")
+        end_date = request.end_date or now_cn().strftime("%Y-%m-%d")
         start_date = request.start_date or (
-            datetime.now() - timedelta(days=365 * 3)
+            now_cn() - timedelta(days=365 * 3)
         ).strftime("%Y-%m-%d")
 
         def _fetch(code: str, start: str, end: str) -> str:
             return route_to_vendor("get_stock_data", code, start, end)
 
-        results = []
-        for code in tickers:
-            try:
-                result = await run_in_threadpool(
-                    sync_symbol,
-                    code,
-                    start_date,
-                    end_date,
-                    fetch=_fetch,
-                    adjust=request.adjust,
-                    force=request.force,
-                )
-                results.append({"success": True, **result})
-            except ApiError:
-                raise
-            except Exception as exc:
-                results.append(
-                    {
+        # 串行 await 会让 50 只标的的同步请求排队几分钟；改为有界并发。
+        semaphore = asyncio.Semaphore(3)
+
+        async def _sync_one(code: str) -> dict[str, Any]:
+            async with semaphore:
+                try:
+                    result = await run_in_threadpool(
+                        sync_symbol,
+                        code,
+                        start_date,
+                        end_date,
+                        fetch=_fetch,
+                        adjust=request.adjust,
+                        force=request.force,
+                    )
+                    return {"success": True, **result}
+                except ApiError:
+                    raise
+                except Exception as exc:
+                    return {
                         "success": False,
                         "ticker": code,
                         "message": f"{type(exc).__name__}: {exc}",
                     }
-                )
+
+        results = list(await asyncio.gather(*(_sync_one(code) for code in tickers)))
         return {
             "success": all(item.get("success") for item in results),
             "start_date": start_date,
@@ -4531,10 +4719,13 @@ async def api_paper(
     account: str | None = None, user: dict = Depends(current_user)
 ):
     try:
-        with PAPER_STATE_LOCK:
-            name, broker = _load_paper_broker(account, user)
-            # GET 不落库：查看默认模拟盘不应产生写副作用。
-            return _paper_payload(name, broker)
+        def _read_paper():
+            with PAPER_STATE_LOCK:
+                name, broker = _load_paper_broker(account, user)
+                # GET 不落库：查看默认模拟盘不应产生写副作用。
+                return _paper_payload(name, broker)
+
+        return await run_in_threadpool(_read_paper)
     except ApiError:
         raise
     except Exception as exc:
@@ -4545,9 +4736,10 @@ async def api_paper(
 async def api_paper_accounts(user: dict = Depends(current_user)):
     try:
         if load_config().multi_user and not _is_admin_user(user):
-            items = list_paper_accounts((user or {}).get("username") or "")
+            owner = (user or {}).get("username") or ""
+            items = await run_in_threadpool(list_paper_accounts, owner)
         else:
-            items = list_paper_accounts()
+            items = await run_in_threadpool(list_paper_accounts)
         return {"success": True, "items": items}
     except ApiError:
         raise
@@ -4717,7 +4909,7 @@ async def api_paper_mark(
             name, broker = _load_paper_broker(request.account, user)
             owner = "" if _is_admin_user(user) else (user or {}).get("username") or ""
             broker.mark_to_market(
-                request.date or datetime.now().strftime("%Y-%m-%d"),
+                request.date or now_cn().strftime("%Y-%m-%d"),
                 prices or {},
             )
             _save_paper_broker(name, broker, owner)
@@ -4756,15 +4948,20 @@ async def api_paper_advance(
         if span < 0 or span > 366:
             return error_payload("推进区间需在 0-366 天内", code="bad_request")
 
-        with PAPER_STATE_LOCK:
-            name, broker = _load_paper_broker(request.account, user)
-            tickers = set(broker.positions().keys())
-            tickers.update(
-                order.ticker
-                for order in broker.account().orders
-                if order.status == "pending"
-            )
-            last_date = broker.last_processed_date
+        def _snapshot_state():
+            with PAPER_STATE_LOCK:
+                name, broker = _load_paper_broker(request.account, user)
+                pending = set(broker.positions().keys())
+                pending.update(
+                    order.ticker
+                    for order in broker.account().orders
+                    if order.status == "pending"
+                )
+                return pending, broker.last_processed_date
+
+        # SQLite 读取与撮合都是阻塞工作，统一放到工作者线程，锁在
+        # 工作者线程内部获取，绝不在事件循环里持锁等待 IO。
+        tickers, last_date = await run_in_threadpool(_snapshot_state)
         # 不允许重放已经处理过的日期；前端默认“最近两周”时自动从上次之后开始。
         start_date = request.start_date
         if last_date and start_date <= last_date:
@@ -4787,20 +4984,27 @@ async def api_paper_advance(
             if tickers
             else {}
         )
-        with PAPER_STATE_LOCK:
-            # 重新读取状态，避免覆盖取数期间新增的委托。
-            name, broker = _load_paper_broker(request.account, user)
-            if frames:
-                # 纯 CPU 撮合：在锁内同步执行，避免持锁 await 导致事件循环死锁。
-                advance_broker(broker, frames)
-            owner = "" if _is_admin_user(user) else (user or {}).get("username") or ""
-            _save_paper_broker(name, broker, owner)
-            return {
-                "success": True,
-                "start_date": start_date,
-                "tickers": sorted(tickers),
-                "report": broker.report(last_orders=100),
-            }
+        def _advance_and_save():
+            with PAPER_STATE_LOCK:
+                # 重新读取状态，避免覆盖取数期间新增的委托。
+                name, broker = _load_paper_broker(request.account, user)
+                if frames:
+                    # 逐日撮合是纯 CPU 工作（最多 366 天 × N 只标的），
+                    # 在工作者线程内持锁执行，不阻塞事件循环。
+                    advance_broker(broker, frames)
+                owner = (
+                    "" if _is_admin_user(user) else (user or {}).get("username") or ""
+                )
+                _save_paper_broker(name, broker, owner)
+                return broker.report(last_orders=100)
+
+        report = await run_in_threadpool(_advance_and_save)
+        return {
+            "success": True,
+            "start_date": start_date,
+            "tickers": sorted(tickers),
+            "report": report,
+        }
     except ApiError:
         raise
     except Exception as exc:
@@ -4861,18 +5065,26 @@ def _check_database() -> dict[str, Any]:
 
         path = db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(path), timeout=5) as conn:
+        # sqlite3.Connection 的上下文管理器只负责 commit/rollback，**不会
+        # 关闭连接**；探针每几秒一次会持续泄漏 fd。显式 close。
+        conn = sqlite3.connect(str(path), timeout=5)
+        try:
             rows = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
+        finally:
+            conn.close()
         tables = {str(row[0]) for row in rows}
         missing = [name for name in REQUIRED_DB_TABLES if name not in tables]
         if missing:
             _ensure_db_schema()
-            with sqlite3.connect(str(path), timeout=5) as conn:
+            conn = sqlite3.connect(str(path), timeout=5)
+            try:
                 rows = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
+            finally:
+                conn.close()
             tables = {str(row[0]) for row in rows}
             missing = [name for name in REQUIRED_DB_TABLES if name not in tables]
         if missing:
@@ -4976,7 +5188,13 @@ def _check_disk() -> dict[str, Any]:
 
 async def readyz():
     """就绪探针：真实检查数据库、调度器与磁盘，任一必需检查失败返回 503。"""
-    checks = [_check_database(), _check_scheduler(), _check_disk()]
+    # 探针会被 K8s/Docker 高频调用；SQLite 打开与磁盘统计都是阻塞调用，
+    # 不能在事件循环里执行。
+    checks = [
+        await run_in_threadpool(_check_database),
+        await run_in_threadpool(_check_scheduler),
+        await run_in_threadpool(_check_disk),
+    ]
     failed = [c for c in checks if c["required"] and c["status"] == "failed"]
     ready = not failed
     # 处于限流冷却期的数据源（只做展示，不影响就绪判定）

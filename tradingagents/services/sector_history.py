@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 _NAME_CACHE_TTL = 3600
@@ -63,8 +63,10 @@ def get_sector_history(name: str, days: int = 60) -> dict[str, Any]:
     if not name:
         return {"success": False, "message": "请提供板块名称。"}
 
+    from tradingagents.timeutil import now_cn
+
     days = max(5, min(int(days or 60), 250))
-    end = datetime.now()
+    end = now_cn()
     start = end - timedelta(days=max(120, days * 2))
     try:
         frame = _call(

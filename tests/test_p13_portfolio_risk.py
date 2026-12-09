@@ -88,6 +88,29 @@ class PortfolioRiskTests(TempPortfolioMixin):
         self.assertTrue(result["rebalance"]["success"])
         self.assertTrue(result["rebalance"]["items"])
 
+    def test_pre_listing_days_are_renormalized_not_zeroed(self):
+        """上市前的持仓不能按 0 收益计入：会系统性低估波动与相关性。"""
+        from tradingagents.services.portfolio_risk import _portfolio_return_series
+
+        dates = pd.bdate_range("2024-01-02", periods=200)
+        up = pd.Series(100.0 * (1.01 ** np.arange(len(dates))), index=dates)
+        flat = pd.Series(50.0 * np.ones(len(dates)), index=dates)
+        # C 前 120 天还没上市（无价格）
+        late = pd.Series(np.nan, index=dates, dtype=float)
+        late.iloc[120:] = 20.0
+        closes = pd.DataFrame({"A": up, "B": flat, "C": late})
+
+        weights = {"A": 0.4, "B": 0.4, "C": 0.2}
+        returns, coverage = _portfolio_return_series(closes, weights)
+
+        # 前 120 天只有 A/B 有数据：按可用权重归一 → 0.4*1% / 0.8 = 0.5%
+        self.assertAlmostEqual(float(returns.iloc[:120].mean()), 0.005, places=6)
+        # 覆盖率反映"有多少持仓有行情"
+        self.assertAlmostEqual(float(coverage.iloc[0]), 0.8, places=6)
+        self.assertAlmostEqual(float(coverage.iloc[-1]), 1.0, places=6)
+        # 全部有行情之后：三只一起，A 贡献 0.4%*... → 0.4*1%/1.0 = 0.4%
+        self.assertAlmostEqual(float(returns.iloc[-1]), 0.004, places=6)
+
     def test_weights_use_equity_denominator(self):
         from tradingagents.services.portfolio_risk import _weights
 

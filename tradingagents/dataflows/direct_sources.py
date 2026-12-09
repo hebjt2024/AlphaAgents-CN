@@ -280,13 +280,15 @@ def get_em_dragon_tiger(
     if not code or not is_a_share_code(code):
         return f"[不适用] '{ticker}' 不是 A 股标的，无龙虎榜数据"
 
+    from tradingagents.timeutil import now_cn
+
     if curr_date:
         try:
             end_dt = datetime.strptime(str(curr_date)[:10], "%Y-%m-%d")
         except ValueError:
-            end_dt = datetime.now()
+            end_dt = now_cn().replace(tzinfo=None)
     else:
-        end_dt = datetime.now()
+        end_dt = now_cn().replace(tzinfo=None)
     start_dt = end_dt - timedelta(days=max(1, int(look_back_days)))
     filter_text = (
         f'(SECURITY_CODE="{code}")'
@@ -388,6 +390,14 @@ _TENCENT_FIELDS = {
     46: "pb",
 }
 
+#: 腾讯字段量纲 → 元/手。不换算会与东财快照（元）混用：成交额类告警
+#: 会小 1 万倍而永远不触发，市值展示会差 1e8。
+_TENCENT_UNIT_MULTIPLIERS = {
+    "amount": 1e4,
+    "float_market_cap": 1e8,
+    "market_cap": 1e8,
+}
+
 
 def _tencent_symbol(code: str) -> str:
     exchange = _exchange(code)
@@ -462,8 +472,14 @@ def _parse_tencent_line(line: str) -> dict[str, Any] | None:
         "source": "tencent",
     }
     for index, key in _TENCENT_FIELDS.items():
-        quote[key] = value(index)
+        raw_value = value(index)
+        multiplier = _TENCENT_UNIT_MULTIPLIERS.get(key)
+        if multiplier is not None and isinstance(raw_value, (int, float)):
+            raw_value = raw_value * multiplier
+        quote[key] = raw_value
     # 腾讯的名称字段是中文名，其余为数值；缺失字段返回 None，由调用方处理。
+    # 成交额/市值已统一换算为元，与东方财富快照同口径。
+    quote["units"] = "cny"
     return quote
 
 

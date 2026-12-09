@@ -29,6 +29,7 @@ from tradingagents.storage import (
     update_position_prices,
     upsert_position,
 )
+from tradingagents.timeutil import today_cn
 
 from .risk_engine import PortfolioRiskEngine, PositionView, RiskLimits
 
@@ -311,7 +312,7 @@ def record_snapshot(
     pos_value = float(snapshot["equity"]) - float(snapshot["cash"])
     row = save_portfolio_snapshot(
         name,
-        snapshot_date or date.today().isoformat(),
+        snapshot_date or today_cn().isoformat(),
         cash=float(snapshot["cash"]),
         position_value=pos_value,
         equity=float(snapshot["equity"]),
@@ -437,7 +438,7 @@ def portfolio_performance(
     if not snapshots:
         current = portfolio_snapshot(name)
         point = {
-            "snapshot_date": date.today().isoformat(),
+            "snapshot_date": today_cn().isoformat(),
             "cash": current.get("cash", 0),
             "position_value": float(current.get("equity", 0))
             - float(current.get("cash", 0)),

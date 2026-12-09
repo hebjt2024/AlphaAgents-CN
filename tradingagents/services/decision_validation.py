@@ -451,6 +451,18 @@ def assess_analysis_evidence(
         result.get("as_of"),
     )
 
+    # 引用要能对上"本次确实取到的数据"：只写引用、但整轮没有任何取数记录，
+    # 说明引用很可能是模型自行编造的。仅在能确认"记录为空"时告警——没有
+    # 采集信息（例如旧调用方/测试）不改变结论等级。
+    provenance = state.get("data_provenance")
+    if citations and isinstance(provenance, list) and not provenance:
+        add_item(
+            "数据取数溯源",
+            "warning",
+            "结构化决策给出了引用，但本次分析没有记录到任何取数来源",
+            result.get("as_of"),
+        )
+
     if state.get("analysis_completed") is False or state.get("analysis_cancelled") is True:
         add_item(
             "分析完成状态",

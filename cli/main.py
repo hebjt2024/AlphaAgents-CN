@@ -3548,6 +3548,155 @@ def strategy_scan(
     console.print("[dim]策略结果为规则化近似，仅供研究参考。[/dim]")
 
 
+@app.command("strategy-optimize")
+def strategy_optimize(
+    ticker: str = typer.Argument(..., help="股票代码或名称，如 600519 / 贵州茅台"),
+    strategy: str = typer.Argument(..., help="可调策略 key，如 ma_golden_cross"),
+    date: str | None = typer.Option(None, "--date", help="分析日期 YYYY-MM-DD，默认最新"),
+    days: int | None = typer.Option(None, "--days", help="评估窗口 bar 数，默认完整窗口"),
+    horizon: int = typer.Option(10, "--horizon", help="前瞻收益周期（交易日）"),
+    grid: str | None = typer.Option(
+        None, "--grid", help='JSON 参数网格，例如 \'{"fast":[5,8],"slow":[10,20]}\''
+    ),
+    json_output: bool = typer.Option(False, "--json", help="输出完整 JSON"),
+):
+    """对可调策略做参数网格寻优（样本内选择 + 样本外留出确认）。
+
+    示例：
+      alphaagents strategy-optimize 600519 ma_golden_cross
+      alphaagents strategy-optimize 600519 rsi_reversal --grid '{"window":[6,14],"oversold":[25,30]}'
+    """
+    import json
+
+    from tradingagents.services.strategy_backtest import optimize_strategy
+
+    try:
+        param_grid = json.loads(grid) if grid else None
+        result = optimize_strategy(
+            ticker,
+            strategy,
+            date,
+            param_grid,
+            days,
+            horizon,
+        )
+    except Exception as exc:
+        console.print(f"[red]参数寻优失败: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        console.print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    best = result["best"]
+    baseline = result["baseline"]
+    console.print(
+        f"[bold]{result['ticker']}[/bold] · {result['strategy']['name']} · "
+        f"{result['window']['start_date']} ~ {result['window']['end_date']} "
+        f"（{result['candidate_count']} 组合，样本内择优）"
+    )
+    table = Table(title="最优参数（样本内选择）", box=box.ROUNDED)
+    table.add_column("参数", style="cyan")
+    table.add_column("取值", justify="right")
+    for name, value in best["params"].items():
+        table.add_row(name, str(value))
+    console.print(table)
+
+    compare = Table(title="样本内 / 样本外", box=box.ROUNDED)
+    compare.add_column("方案", style="cyan")
+    compare.add_column(f"样本内 {horizon} 日均值", justify="right")
+    compare.add_column("样本外均值", justify="right")
+    compare.add_column("样本外胜率", justify="right")
+    compare.add_column("校正 p", justify="right")
+    for label, item in (("寻优", best), ("默认", baseline)):
+        compare.add_row(
+            label,
+            f"{item['in_sample']['avg'] * 100:.2f}%",
+            f"{item['out_of_sample']['avg'] * 100:.2f}%",
+            f"{item['out_of_sample']['win_rate'] * 100:.1f}%",
+            f"{item.get('p_value_adjusted', 1.0):.4f}",
+        )
+    console.print(compare)
+    for warning in result.get("warnings") or []:
+        console.print(f"[yellow]{warning}[/yellow]")
+
+
+@app.command("strategy-walk-forward")
+def strategy_walk_forward(
+    ticker: str = typer.Argument(..., help="股票代码或名称"),
+    strategy: str = typer.Argument(..., help="可调策略 key"),
+    date: str | None = typer.Option(None, "--date", help="分析日期 YYYY-MM-DD"),
+    days: int | None = typer.Option(None, "--days", help="评估窗口 bar 数"),
+    train_bars: int = typer.Option(120, "--train", help="训练段 bar 数"),
+    test_bars: int = typer.Option(40, "--test", help="测试段 bar 数"),
+    step_bars: int | None = typer.Option(None, "--step", help="滚动步长，默认等于测试段"),
+    horizon: int = typer.Option(10, "--horizon", help="前瞻收益周期"),
+    grid: str | None = typer.Option(None, "--grid", help='JSON 参数网格'),
+    json_output: bool = typer.Option(False, "--json", help="输出完整 JSON"),
+):
+    """滚动 Walk-forward：每个窗口训练段选参、测试段验证。
+
+    示例：
+      alphaagents strategy-walk-forward 600519 ma_golden_cross
+      alphaagents strategy-walk-forward 600519 rsi_reversal --train 160 --test 40
+    """
+    import json
+
+    from tradingagents.services.strategy_backtest import walk_forward_strategy
+
+    try:
+        param_grid = json.loads(grid) if grid else None
+        result = walk_forward_strategy(
+            ticker,
+            strategy,
+            date,
+            param_grid,
+            days,
+            train_bars,
+            test_bars,
+            step_bars,
+            horizon,
+        )
+    except Exception as exc:
+        console.print(f"[red]Walk-forward 失败: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        console.print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    console.print(
+        f"[bold]{result['ticker']}[/bold] · {result['strategy']['name']} · "
+        f"{result['window_count']} 个滚动窗口"
+    )
+    table = Table(title="各窗口选出的参数", box=box.ROUNDED)
+    table.add_column("#", style="dim")
+    table.add_column("测试区间")
+    table.add_column("参数")
+    table.add_column("样本外均值", justify="right")
+    for window in result["windows"]:
+        params = ", ".join(
+            f"{name}={value}" for name, value in window["selected_params"].items()
+        )
+        table.add_row(
+            str(window["index"]),
+            f"{window['test']['start_date']} ~ {window['test']['end_date']}",
+            params,
+            f"{window['out_of_sample']['avg'] * 100:.2f}%",
+        )
+    console.print(table)
+
+    aggregate = result["aggregate_out_of_sample"]
+    console.print(
+        f"聚合样本外均值 {aggregate['avg'] * 100:.2f}% · "
+        f"胜率 {aggregate['win_rate'] * 100:.1f}% · "
+        f"有效样本 {aggregate['effective_count']} · "
+        f"推荐参数 {result['recommended_params']}"
+    )
+    for warning in result.get("warnings") or []:
+        console.print(f"[yellow]{warning}[/yellow]")
+
+
 watch_app = typer.Typer(help="自选股管理")
 app.add_typer(watch_app, name="watch")
 

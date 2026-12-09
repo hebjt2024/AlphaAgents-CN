@@ -486,5 +486,33 @@ class OpenApiTests(EnvMixin):
         self.assertTrue(content["application/json"]["schema"])
 
 
+class JobStatePersistenceTests(unittest.TestCase):
+    """任务状态写库失败不能被静默吞掉：否则任务永远停在 queued。"""
+
+    def test_persist_retries_then_reports_failure(self):
+        from unittest.mock import patch
+
+        calls = {"n": 0}
+
+        def _always_fail(*args, **kwargs):
+            calls["n"] += 1
+            raise RuntimeError("disk full")
+
+        with patch.object(server, "time") as fake_time:
+            fake_time.sleep = lambda *a, **k: None
+            ok = server._persist_job_state(_always_fail, 1)
+        self.assertFalse(ok)
+        self.assertEqual(calls["n"], 3, "写库失败必须重试")
+
+    def test_persist_returns_true_on_success(self):
+        calls = {"n": 0}
+
+        def _ok(*args, **kwargs):
+            calls["n"] += 1
+
+        self.assertTrue(server._persist_job_state(_ok, 1))
+        self.assertEqual(calls["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

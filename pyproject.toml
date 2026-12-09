@@ -70,6 +70,9 @@ webui = ["frontend/*", "frontend/vendor/*"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 addopts = "-q --strict-markers"
+markers = [
+    "regression: 口径回归流水线（qfq 拼接 / 入场价 / 显著性 / 量纲）",
+]
 
 [tool.ruff]
 line-length = 100

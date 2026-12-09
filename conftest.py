@@ -24,6 +24,12 @@ os.environ["TA_MARKET_CACHE"] = "0"
 os.environ["TA_MARKET_DB"] = str(
     Path(tempfile.mkdtemp(prefix="alphaagents-test-market-")) / "market.db"
 )
+# 交易日历现在会落盘复用；测试必须指向临时文件，否则 mock 出来的
+# "2024-01-02/03" 日历会被后续测试进程当成真实日历恢复。
+os.environ["TA_TRADE_CALENDAR_PATH"] = str(
+    Path(tempfile.mkdtemp(prefix="alphaagents-test-calendar-"))
+    / "trade_calendar.json"
+)
 
 
 # ---------------------------------------------------------------------------

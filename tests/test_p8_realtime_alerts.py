@@ -37,6 +37,23 @@ class TempDbMixin(unittest.TestCase):
 
 
 class RealtimeTests(unittest.TestCase):
+    def test_market_session_converts_utc_to_china_time(self):
+        """传入 UTC 时间也必须按北京时间判断交易时段。"""
+        from datetime import timezone
+
+        from tradingagents.dataflows import realtime
+
+        # 2024-01-02 02:00 UTC = 10:00 北京时间 → 上午连续竞价
+        utc_morning = datetime(2024, 1, 2, 2, 0, tzinfo=timezone.utc)
+        with (
+            patch.object(realtime, "is_cn_trading_day", return_value=True),
+            patch.object(realtime, "calendar_degraded", return_value=False),
+        ):
+            result = realtime.market_session(utc_morning)
+        self.assertEqual(result["status"], "open")
+        self.assertTrue(result["is_open"])
+        self.assertEqual(result["time"], "10:00:00")
+
     def test_quote_normalization(self):
         from tradingagents.dataflows.realtime import get_realtime_quotes
 

@@ -15,12 +15,30 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
 import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from tradingagents.timeutil import now_cn, today_cn
+
+logger = logging.getLogger(__name__)
+
+#: 交易日历磁盘缓存：避免每次进程重启都打一次网络（容器滚动重启很常见）。
+_CALENDAR_FILE = os.getenv("TA_TRADE_CALENDAR_PATH") or str(
+    Path.cwd() / "data" / "trade_calendar.json"
+)
+#: 磁盘缓存的可用期：交易日历变化很慢，7 天内无需重新抓取。
+_PERSIST_TTL = 7 * 24 * 3600
 
 _lock = threading.Lock()
+#: 独立的取数锁：多个分析师同时首次调用时只允许一个真正下载日历，
+#: 其余线程在锁上等待并复用结果。不能用 _lock 承担这件事——它还需要
+#: 保护读缓存路径，长时间持有会让所有交易日判断卡在网络上。
+_load_lock = threading.Lock()
 _cached_dates: set | None = None
 _cache_ts: float = 0.0
 _CACHE_TTL = 24 * 3600
@@ -43,7 +61,7 @@ _calendar_retry_ts: float = 0.0
 
 
 def cn_today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return now_cn().strftime("%Y-%m-%d")
 
 
 def _parse_date(value) -> date:
@@ -68,8 +86,9 @@ def _load_trade_dates() -> set:
     """
     global _cached_dates, _cache_ts, _calendar_unavailable
     global _calendar_retry_ts
-    now = time.time()
-    with _lock:
+
+    def _fresh(now: float) -> set | None:
+        """返回可复用的日历；``None`` 表示需要取数。"""
         if _cached_dates is not None and (now - _cache_ts) < _CACHE_TTL:
             return _cached_dates
         # 降级状态下做短间隔重试，避免每次调用都去打网络
@@ -78,9 +97,46 @@ def _load_trade_dates() -> set:
             and (now - _calendar_retry_ts) < _CALENDAR_RETRY_INTERVAL
         ):
             return _cached_dates if _cached_dates is not None else set()
+        return None
 
+    now = time.time()
+    with _lock:
+        ready = _fresh(now)
+    if ready is not None:
+        return ready
+
+    # 单飞：并发调用只允许一个线程取数，其余等待并复用结果。
+    with _load_lock:
+        now = time.time()
+        with _lock:
+            ready = _fresh(now)
+        if ready is not None:
+            return ready
+
+        dates = _fetch_trade_dates()
+        fetched = bool(dates)
+        with _lock:
+            if fetched:
+                # 成功：写入缓存，并清除降级状态
+                _cached_dates = dates
+                _cache_ts = now
+                _calendar_unavailable = False
+                _calendar_retry_ts = 0.0
+                _persist_to_disk(dates, now)
+                return dates
+
+            # 失败：绝不把空集合缓存成“有效交易日历”
+            _calendar_unavailable = True
+            _calendar_retry_ts = now
+            if _cached_dates is not None:
+                # 保留上一次成功抓到的日历（过期也比工作日规则准确）
+                return _cached_dates
+            return dates
+
+
+def _fetch_trade_dates() -> set:
+    """真正从数据源抓取交易日集合（调用方持有 _load_lock）。"""
     dates: set = set()
-    fetched = False
     try:
         import akshare as ak
 
@@ -97,26 +153,54 @@ def _load_trade_dates() -> set:
                     dates.add(_parse_date(value).isoformat())
                 except Exception:
                     continue
-            fetched = bool(dates)
-    except Exception:
-        fetched = False
+    except Exception as exc:
+        # 以前这里是完全静默的；日历不可用会改变所有"是否交易日"的判断，
+        # 至少留下一条 warning 供运维排查。
+        logger.warning("交易日历抓取失败，将退化为工作日规则：%s", exc)
+        return set()
+    return dates
 
-    with _lock:
-        if fetched:
-            # 成功：写入缓存，并清除降级状态
-            _cached_dates = dates
-            _cache_ts = now
-            _calendar_unavailable = False
-            _calendar_retry_ts = 0.0
-            return dates
 
-        # 失败：绝不把空集合缓存成“有效交易日历”
-        _calendar_unavailable = True
-        _calendar_retry_ts = now
-        if _cached_dates is not None:
-            # 保留上一次成功抓到的日历（过期也比工作日规则准确）
-            return _cached_dates
-        return dates
+def _persist_to_disk(dates: set, timestamp: float) -> None:
+    """把日历写入磁盘（原子替换）；失败不影响主流程。"""
+    try:
+        path = Path(_CALENDAR_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {"ts": timestamp, "dates": sorted(dates)},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except Exception as exc:  # pragma: no cover - 磁盘不可写时静默降级
+        logger.debug("交易日历落盘失败：%s", exc)
+
+
+def _restore_from_disk() -> None:
+    """进程启动时从磁盘恢复日历，避免每次重启都联网。"""
+    global _cached_dates, _cache_ts
+    try:
+        path = Path(_CALENDAR_FILE)
+        if not path.exists():
+            return
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        dates = set(payload.get("dates") or [])
+        timestamp = float(payload.get("ts") or 0.0)
+        if not dates or time.time() - timestamp > _PERSIST_TTL:
+            return
+        with _lock:
+            if _cached_dates is None:
+                _cached_dates = dates
+                # 恢复后视为刚加载，24 小时后再刷新。
+                _cache_ts = time.time()
+    except Exception as exc:  # pragma: no cover
+        logger.debug("交易日历磁盘缓存读取失败：%s", exc)
+
+
+_restore_from_disk()
 
 
 def calendar_degraded() -> bool:
@@ -201,7 +285,7 @@ def validate_analysis_date(symbol: str, date_str: str) -> tuple[bool, str, str |
         return False, "日期格式必须为 YYYY-MM-DD", None
 
     # 所有市场都不允许分析未来日期（会造成无数据或未来函数）
-    today = date.today()
+    today = today_cn()
     if parsed > today:
         return (
             False,

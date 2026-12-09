@@ -106,6 +106,40 @@ class StrategyBacktestTests(unittest.TestCase):
         self.assertEqual(item["ranking_basis"], "in_sample_only")
         self.assertIn("样本外有效样本量", item["note"])
 
+    def test_non_overlapping_sample_for_significance(self):
+        """重叠的前瞻观测不能全部进入显著性检验。"""
+        from tradingagents.services.backtest_engine import (
+            non_overlapping_returns,
+        )
+
+        points = [
+            {"index": index, "return": 0.01}
+            for index in (0, 2, 5, 8)
+        ]
+        # 区间 [1,5] 与 [6,10] 不重叠；[3,7]、[9,13] 与已选区间重叠
+        selected = non_overlapping_returns(points, 5)
+        self.assertEqual(len(selected), 2)
+
+    def test_effective_count_uses_non_overlap_not_count_over_horizon(self):
+        frame = make_frame()
+        with patch(
+            "tradingagents.services.backtest._load_prices",
+            return_value=frame,
+        ):
+            result = run_strategy_backtest(
+                "600519", "2025-01-01", ["ma_golden_cross"], days=200
+            )
+        item = result["strategies"][0]
+        horizon = item["forward"]["10"]
+        self.assertLessEqual(horizon["effective_count"], horizon["count"])
+        # 非重叠样本量必须是整数计数，而不是 count/horizon 的近似值
+        self.assertIsInstance(horizon["effective_count"], int)
+        self.assertEqual(
+            item["test_sample_size"],
+            item["effective_sample_size"],
+        )
+        self.assertIn("data_warnings", result)
+
     def test_equity_uses_shared_cost_model(self):
         """净值模拟必须走共享引擎：交易成本必须体现在净值里。"""
         frame = make_frame()

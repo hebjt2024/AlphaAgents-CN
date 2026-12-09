@@ -253,6 +253,50 @@ class MultiUserApiTests(TempUserDbMixin):
             404,
         )
 
+    def test_strategy_alerts_only_scan_callers_watchlist(self):
+        """策略预警必须按调用者过滤自选股（此前会扫描所有人的自选股）。"""
+        admin = self._login("admin", "adminpass123")
+        admin_headers = {"X-API-Key": admin}
+        self.client.post(
+            "/api/users",
+            headers=admin_headers,
+            json={"username": "bob2", "password": "password123", "role": "analyst"},
+        )
+        bob = self._login("bob2", "password123")
+
+        # bob 自选 600519；admin 自选 000001（默认账户）
+        self.client.post(
+            "/api/watchlist",
+            headers={"X-API-Key": bob},
+            json={"ticker": "600519"},
+        )
+        self.client.post(
+            "/api/watchlist",
+            headers=admin_headers,
+            json={"ticker": "000001"},
+        )
+
+        scanned: list[list[str]] = []
+
+        def _fake_scan(tickers, *args, **kwargs):
+            scanned.append(list(tickers))
+            return []
+
+        with patch(
+            "tradingagents.strategies.scanner.scan_watchlist", _fake_scan
+        ):
+            resp = self.client.get(
+                "/api/strategy-alerts", headers={"X-API-Key": bob}
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.client.get("/api/strategy-alerts", headers=admin_headers)
+
+        # bob 只能扫到自己的自选股；admin 才能看到全部
+        self.assertTrue(scanned)
+        self.assertEqual(scanned[0], ["600519"])
+        self.assertIn("000001", scanned[-1])
+        self.assertIn("600519", scanned[-1])
+
     def test_internal_exception_is_sanitized_and_status_is_4xx(self):
         admin = self._login("admin", "adminpass123")
         headers = {"X-API-Key": admin}

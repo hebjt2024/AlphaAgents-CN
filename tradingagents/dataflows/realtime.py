@@ -17,8 +17,10 @@ from typing import Any
 
 import pandas as pd
 
+from tradingagents.timeutil import as_cn, now_cn
+
 from .ashare_rules import normalize_code
-from .trade_calendar import is_cn_trading_day
+from .trade_calendar import calendar_degraded, is_cn_trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -80,12 +82,15 @@ def market_session(now: datetime | None = None) -> dict[str, Any]:
     返回 ``status``：``pre_open`` / ``open`` / ``lunch_break`` /
     ``closed`` / ``holiday``；``is_open`` 表示是否可产生盘中信号。
     """
-    current = now or datetime.now()
+    # 必须用中国市场时间：宿主机/容器是 UTC 时，16:00 UTC 已是北京次日。
+    # 调用方传入的时间也统一换算到 Asia/Shanghai（naive 时间视为中国时间）。
+    current = as_cn(now) if now is not None else now_cn()
     today = current.strftime("%Y-%m-%d")
     try:
         trading_day = is_cn_trading_day(today)
     except Exception:
         trading_day = current.weekday() < 5
+    degraded = calendar_degraded()
     if not trading_day:
         return {
             "date": today,
@@ -93,6 +98,7 @@ def market_session(now: datetime | None = None) -> dict[str, Any]:
             "status": "holiday",
             "is_open": False,
             "label": "非交易日",
+            "calendar_degraded": degraded,
         }
 
     clock = current.hour * 60 + current.minute
@@ -112,6 +118,8 @@ def market_session(now: datetime | None = None) -> dict[str, Any]:
         "status": status,
         "is_open": status == "open",
         "label": label,
+        # 日历不可用时按工作日规则判断，法定节假日可能被误判为交易日。
+        "calendar_degraded": degraded,
     }
 
 
@@ -201,8 +209,9 @@ def get_intraday_bars(
     if period not in INTRADAY_PERIODS:
         period = "5"
     days = max(1, min(int(days), 10))
-    start = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    end = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    current = now_cn()
+    start = (current - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    end = current.strftime("%Y-%m-%d %H:%M:%S")
 
     from . import akshare_adapter as adapter
 

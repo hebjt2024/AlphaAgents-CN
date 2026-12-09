@@ -503,6 +503,27 @@ def test_missing_reports_and_citations_are_warnings_not_blocked():
     assert any(item["label"] == "结构化引用" and item["status"] == "missing" for item in evidence["items"])
 
 
+def test_citations_without_provenance_are_warned():
+    """有结构化引用、但本轮没有任何取数记录 → 引用可能是编造的。"""
+    state = _analysis_state()
+    state["decision_structured"] = parse_structured_decision(
+        state["final_trade_decision"]
+    )
+    state["decision_structured"]["citations"] = ["某券商研报"]
+    state["data_provenance"] = []
+
+    evidence = assess_analysis_evidence(state, "BUY", "BUY")
+    assert any(
+        item["label"] == "数据取数溯源" and item["status"] == "warning"
+        for item in evidence["items"]
+    )
+
+    # 有取数记录时不再告警
+    state["data_provenance"] = [{"source": "行情(日线)", "rows": 20}]
+    evidence = assess_analysis_evidence(state, "BUY", "BUY")
+    assert not any(item["label"] == "数据取数溯源" for item in evidence["items"])
+
+
 def test_partial_strategy_failure_is_warning():
     state = _analysis_state()
     state["strategy_result"]["signals"] = [

@@ -48,6 +48,14 @@ jobs:
           # CI 中不触发真实网络请求
           AKSHARE_TEST_MODE: "1"
 
+      # 口径回归流水线：单独跑一遍"结论会静默失真"的守卫用例，
+      # 一旦 qfq 拼接 / 入场价 / 显著性 / 量纲被改坏，这里立刻红。
+      - name: 口径回归流水线
+        run: |
+          uv run pytest tests/ -m regression -v --tb=short
+        env:
+          AKSHARE_TEST_MODE: "1"
+
   license-check:
     name: 许可合规检查
     runs-on: ubuntu-latest

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -50,11 +51,40 @@ LOT_SIZE = 100
 #: 15 个策略 × 3 个前瞻周期 = 45 个统计量，没有样本量门槛就一定会挑出噪声。
 MIN_EFFECTIVE_SAMPLE = 8
 
+#: 信号前瞻收益的显著性检验门槛（**非重叠**样本数）。
+#: 为什么与 ``MIN_EFFECTIVE_SAMPLE`` 分开：10 日前瞻窗口彼此高度重叠，
+#: 在约 136 根 bar 的样本外区间里，非重叠样本最多只有 ~13 个；沿用 8 会让
+#: 所有策略都判成"样本不足"，样本外排名永远无法生效。
+MIN_SIGNAL_TEST_SAMPLE = 5
+
 #: 价格比较容差（A 股报价按分四舍五入，比较时留一点容差）。
 _PRICE_EPS = 1e-6
 
 #: 年化交易日数。
 TRADING_DAYS_PER_YEAR = 252
+
+
+def _env_float(name: str, default: float) -> float:
+    """读取非负浮点环境变量；非法值回退默认，避免导入期崩溃。"""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    return value if value >= 0 else default
 
 
 @dataclass
@@ -144,6 +174,24 @@ class ExecutionRules:
     atr_fallback_pct: float = 0.03
     #: 单笔风险预算（占总资金比例）；<= 0 表示不按风险缩放仓位。
     risk_per_trade: float = 0.01
+    #: 单笔订单最多占用当日成交量的比例（0 = 不限制）。
+    #:
+    #: WHY：旧实现假设"想成交多少就成交多少"，在流动性差的标的上会系统性
+    #: 高估可建仓规模（回测里能买到 10 万股，实际封单只成交几百股）。
+    #: 口径：行情的 Volume 为"手"（1 手 = 100 股）。
+    volume_participation: float = _env_float(
+        "BACKTEST_VOLUME_PARTICIPATION", 0.10
+    )
+    #: 封板（涨停/跌停）排队时，当日最多能成交的成交量比例（0 = 完全不成交）。
+    #:
+    #: WHY 与普通交易日分开：封板时你是排在队尾的，能拿到的量远小于
+    #: 正常下单；旧实现是"涨停一律买不到、跌停一律卖不掉"，前者过于悲观
+    #: （涨停当天确实能排到一部分），后者过于乐观。
+    limit_queue_ratio: float = _env_float(
+        "BACKTEST_LIMIT_QUEUE_RATIO", 0.05
+    )
+    #: 排队挂单最多保留的交易日数，超时撤销（避免无限期挂单）。
+    max_queue_days: int = _env_int("BACKTEST_MAX_QUEUE_DAYS", 3)
     #: 是否启用 ATR 止损（买入持有等场景关闭）。
     stop_enabled: bool = True
     #: 是否启用 ATR 止盈。
@@ -163,6 +211,9 @@ class ExecutionRules:
             "atr_window": self.atr_window,
             "atr_fallback_pct": self.atr_fallback_pct,
             "risk_per_trade": self.risk_per_trade,
+            "volume_participation": self.volume_participation,
+            "limit_queue_ratio": self.limit_queue_ratio,
+            "max_queue_days": self.max_queue_days,
             "stop_enabled": self.stop_enabled,
             "target_enabled": self.target_enabled,
         }
@@ -184,6 +235,9 @@ class SimulationResult:
     trade_count: int = 0
     total_cost: float = 0.0
     notes: list[str] = field(default_factory=list)
+    #: 本次撮合使用的成交模型（流动性参与率、封板排队比例等），随结果一起输出，
+    #: 便于对比"换了成交模型后结果变了多少"。
+    fill_model: dict[str, Any] = field(default_factory=dict)
 
     def summary(self, initial_cash: float) -> dict[str, Any]:
         """输出统一的指标字典（两个入口共用同一套 key）。"""
@@ -199,6 +253,7 @@ class SimulationResult:
             "effective_sample_size": self.trade_count,
             "sample_insufficient": self.trade_count < MIN_EFFECTIVE_SAMPLE,
             "equity_curve": self.equity_curve,
+            "fill_model": dict(self.fill_model),
         }
 
 
@@ -407,6 +462,62 @@ def benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
     return adjusted
 
 
+def non_overlapping_points(
+    points: Sequence[dict[str, Any]],
+    horizon: int,
+) -> list[dict[str, Any]]:
+    """从前瞻观测中挑出**互不重叠**的最大子集（区间调度）。
+
+    每个观测的区间是 ``[index+1, index+horizon]``。重叠观测共享同一段
+    行情，不构成独立证据；显著性检验必须只用非重叠子样本，否则 t 值会
+    被放大数倍。
+
+    贪心策略"按结束时间最早优先"在区间调度上是最大基数解。
+    """
+    intervals = sorted(
+        (point for point in points if point.get("index") is not None),
+        key=lambda point: (int(point["index"]) + int(horizon), int(point["index"])),
+    )
+    selected: list[dict[str, Any]] = []
+    last_end: int | None = None
+    for point in intervals:
+        entry = int(point["index"]) + 1
+        exit_index = int(point["index"]) + int(horizon)
+        if last_end is not None and entry <= last_end:
+            continue
+        selected.append(point)
+        last_end = exit_index
+    return selected
+
+
+def non_overlapping_returns(
+    points: Sequence[dict[str, Any]],
+    horizon: int,
+) -> list[float]:
+    """非重叠子样本的前瞻收益（供 t 检验使用）。"""
+    return [
+        float(point["return"])
+        for point in non_overlapping_points(points, horizon)
+        if point.get("return") is not None
+    ]
+
+
+def lower_confidence_mean(values: Sequence[float], k: float = 0.5) -> float:
+    """均值减 k 倍标准差（保守下界），用于对抗"从噪声里挑最优"。
+
+    参数寻优在 10~20 个组合里取最大均值，真实期望往往低于样本均值；
+    用 ``mean - 0.5*std`` 排序可以显著降低选中噪声组合的概率。
+    """
+    sample = [float(value) for value in values]
+    if not sample:
+        return 0.0
+    mean = sum(sample) / len(sample)
+    if len(sample) < 2:
+        return mean
+    variance = sum((value - mean) ** 2 for value in sample) / (len(sample) - 1)
+    return mean - k * math.sqrt(variance)
+
+
 def limit_prices(prev_close: float | None, limit_pct: float) -> tuple[float | None, float | None]:
     """按前收盘价计算涨停价 / 跌停价（四舍五入到分）。
 
@@ -484,6 +595,22 @@ def _normalize_signals(signal_series: Sequence[int] | pd.Series, length: int) ->
     return signals
 
 
+def _capacity_shares(
+    volume_lots: float,
+    ratio: float,
+    lot_size: int,
+) -> int | None:
+    """当日可成交的股数上限；``None`` 表示不限制。
+
+    ``volume_lots`` 是行情里的成交量（口径：手，1 手 = 100 股），
+    ``ratio`` 是可参与比例。向下取整到整手，避免出现零股。
+    """
+    if ratio <= 0 or volume_lots <= 0:
+        return None
+    shares = int(float(volume_lots) * 100 * float(ratio))
+    return (shares // max(1, int(lot_size))) * max(1, int(lot_size))
+
+
 def _at_limit(price: float, limit_price: float | None, upward: bool) -> bool:
     """判断某个价格是否"贴在涨跌停价上"。
 
@@ -559,6 +686,8 @@ def simulate_trades(
     stock_name: str = "",
     start_index: int = 0,
     atr_window: int | None = None,
+    atr_values: Sequence[float] | None = None,
+    gap_map: dict[int, dict[str, Any]] | None = None,
 ) -> SimulationResult:
     """事件驱动撮合。
 
@@ -592,16 +721,30 @@ def simulate_trades(
     dates = pd.to_datetime(frame["Date"])
 
     window = atr_window or rules.atr_window
-    atr_values = atr_series(frame, window).tolist()
+    # ATR 与缺口只依赖行情本身；多策略回测时由调用方预计算并传入，
+    # 避免对同一份 frame 重复做 15 次滚动计算 / 逐日缺口扫描。
+    if atr_values is None:
+        atr_values = atr_series(frame, window).tolist()
+    if gap_map is None:
+        gap_map = {item["index"]: item for item in detect_gaps(frame)}
     limit_pct = price_limit_pct(ticker, stock_name) if ticker else 0.10
-    gap_map = {item["index"]: item for item in detect_gaps(frame)}
+
+    volumes = (
+        frame["Volume"].astype(float).tolist()
+        if "Volume" in frame.columns
+        else [0.0] * total_bars
+    )
 
     cash = float(initial_cash)
-    shares = 0
-    entry_index = -1
-    entry_price = 0.0
+    shares = 0                # 当前持仓股数
+    entry_shares = 0          # 本轮建仓累计股数（分批成交时累加）
+    entry_index = -1          # 首次建仓日
+    last_buy_index = -1       # 最近一次买入日（T+1 判定用）
+    entry_price = 0.0         # 平均建仓价
     entry_amount = 0.0
     entry_cost = 0.0
+    pending_buy_shares = 0    # 排队未成交的买单
+    pending_buy_age = 0
     stop_price = 0.0
     target_price = 0.0
     pending_exit = False
@@ -610,6 +753,39 @@ def simulate_trades(
     equity_values: list[float] = []
     total_cost = 0.0
     trade_returns: list[float] = []
+
+    def _fill_capacity(index: int, at_limit: bool) -> int | None:
+        """当日可成交上限（股）；``None`` 表示不限制。
+
+        封板时按**排队额度**给（你在队尾，能拿到的量远小于普通下单）；
+        普通交易日按**参与率**给。行情缺成交量时不做限制（无从判断）。
+        """
+        if at_limit:
+            if rules.limit_queue_ratio <= 0 or volumes[index] <= 0:
+                return 0
+            return _capacity_shares(
+                volumes[index], rules.limit_queue_ratio, rules.lot_size
+            )
+        return _capacity_shares(
+            volumes[index], rules.volume_participation, rules.lot_size
+        )
+
+    def _execute_buy(index: int, fill_price: float, quantity: int) -> None:
+        """按成交价买入 ``quantity`` 股（可能分多次成交）。"""
+        nonlocal cash, shares, entry_shares, entry_index, last_buy_index
+        nonlocal entry_price, entry_amount, entry_cost, total_cost
+        amount = quantity * fill_price
+        cost = cost_model.buy_cost(amount)
+        cash -= amount + cost
+        total_cost += cost
+        if entry_shares == 0:
+            entry_index = index
+        entry_shares += quantity
+        entry_amount += amount
+        entry_cost += cost
+        entry_price = entry_amount / entry_shares if entry_shares else 0.0
+        shares += quantity
+        last_buy_index = index
 
     for index in range(start_index, total_bars):
         # 决策来自上一根 bar 收盘，本根开盘执行
@@ -637,13 +813,76 @@ def simulate_trades(
             )
 
         # ---------------- 买入 ----------------
-        if shares == 0 and desired == 1 and open_price > 0:
-            if (
-                rules.limit_price_blocked
-                and _at_limit(open_price, limit_up, upward=True)
-            ):
-                # 涨停板开盘：想买买不到。这是突破类策略最大的高估来源 ——
-                # 它们恰恰在股票跳空涨停的那一天发出买入信号。
+        # (1) 先处理排队的买单：信号仍然成立才继续挂单
+        if pending_buy_shares > 0:
+            pending_buy_age += 1
+            if desired != 1:
+                result.notes.append(
+                    f"{date_text}：买入信号消失，撤销排队买单 {pending_buy_shares} 股"
+                )
+                pending_buy_shares = 0
+                pending_buy_age = 0
+            else:
+                at_limit = rules.limit_price_blocked and _at_limit(
+                    open_price, limit_up, upward=True
+                )
+                capacity = _fill_capacity(index, at_limit)
+                fill_price = open_price * (1 + cost_model.slippage_rate)
+                fill_qty = (
+                    pending_buy_shares
+                    if capacity is None
+                    else min(pending_buy_shares, capacity)
+                )
+                # 排队期间价格可能上涨：不能买到超过现金承受能力的股数
+                affordable = (
+                    math.floor(
+                        cash
+                        / (fill_price * (1 + cost_model.commission_rate))
+                        / rules.lot_size
+                    )
+                    * rules.lot_size
+                )
+                if capacity == 0:
+                    # 当日完全不可成交（封板且排队额度为 0 / 无成交量）：
+                    # 保留排队，等下一个可成交日；超时由 max_queue_days 撤销。
+                    fill_qty = 0
+                elif affordable < rules.lot_size:
+                    result.notes.append(
+                        f"{date_text}：现金不足以继续买入排队订单，撤销剩余 "
+                        f"{pending_buy_shares} 股"
+                    )
+                    fill_qty = 0
+                    pending_buy_shares = 0
+                    pending_buy_age = 0
+                else:
+                    fill_qty = min(fill_qty, affordable)
+                if fill_qty > 0:
+                    _execute_buy(index, fill_price, fill_qty)
+                    pending_buy_shares -= fill_qty
+                if pending_buy_shares <= 0:
+                    pending_buy_shares = 0
+                    pending_buy_age = 0
+                elif rules.max_queue_days > 0 and pending_buy_age >= rules.max_queue_days:
+                    result.notes.append(
+                        f"{date_text}：排队买单已挂 {pending_buy_age} 个交易日，"
+                        f"撤销剩余 {pending_buy_shares} 股"
+                    )
+                    pending_buy_shares = 0
+                    pending_buy_age = 0
+
+        # (2) 新开仓（受当日流动性与封板排队限制）
+        if (
+            shares == 0
+            and pending_buy_shares == 0
+            and desired == 1
+            and open_price > 0
+        ):
+            at_limit = rules.limit_price_blocked and _at_limit(
+                open_price, limit_up, upward=True
+            )
+            capacity = _fill_capacity(index, at_limit)
+            if at_limit and capacity == 0:
+                # 涨停封死且排队额度为 0：完全买不到。
                 result.rejected_fills.append(
                     {
                         "date": date_text,
@@ -693,17 +932,33 @@ def simulate_trades(
                         f"{date_text}：资金不足一手，未开仓"
                     )
                 else:
-                    entry_amount = raw_shares * fill_price
-                    entry_cost = cost_model.buy_cost(entry_amount)
-                    cash -= entry_amount + entry_cost
-                    total_cost += entry_cost
-                    shares = raw_shares
-                    entry_index = index
-                    entry_price = fill_price
+                    fill_qty = (
+                        raw_shares
+                        if capacity is None
+                        else min(raw_shares, capacity)
+                    )
+                    if fill_qty < rules.lot_size:
+                        # 当日可成交量不足一手：整单排队，等后续交易日
+                        result.notes.append(
+                            f"{date_text}：当日可成交量不足一手，买单排队等待"
+                        )
+                        pending_buy_shares = raw_shares
+                        pending_buy_age = 0
+                    else:
+                        _execute_buy(index, fill_price, fill_qty)
+                        if fill_qty < raw_shares:
+                            pending_buy_shares = raw_shares - fill_qty
+                            pending_buy_age = 0
+                            result.notes.append(
+                                f"{date_text}：流动性有限，当日成交 {fill_qty} 股，"
+                                f"剩余 {pending_buy_shares} 股排队等待"
+                            )
 
         # ---------------- 离场 ----------------
         if shares > 0:
-            can_exit = not (rules.t_plus_1 and index == entry_index)
+            # T+1：当日买入不可当日卖出。分批建仓时以**最近一次买入日**为准
+            # （宁可保守，也不能出现"当天买当天卖"）。
+            can_exit = not (rules.t_plus_1 and index <= last_buy_index)
             if can_exit:
                 candidates: list[tuple[str, str]] = []
                 if pending_exit:
@@ -750,35 +1005,64 @@ def simulate_trades(
                             blocked = (kind, note)
                         continue
                     exit_price = fill * (1 - cost_model.slippage_rate)
-                    amount = shares * exit_price
+                    # 当日可成交量限制（部分成交）
+                    capacity = _fill_capacity(index, False)
+                    sell_qty = (
+                        shares if capacity is None else min(shares, capacity)
+                    )
+                    if sell_qty < rules.lot_size:
+                        # 当日可成交量不足一手：本次不成交，离场指令延后
+                        if blocked is None:
+                            blocked = (kind, "当日可成交量不足一手")
+                        continue
+                    amount = sell_qty * exit_price
                     exit_cost = cost_model.sell_cost(amount)
                     cash += amount - exit_cost
                     total_cost += exit_cost
-                    pnl = amount - exit_cost - entry_amount - entry_cost
-                    base = entry_amount + entry_cost
+                    # 按卖出比例结转建仓成本（分批成交时必须按比例分摊）
+                    sold_ratio = sell_qty / entry_shares if entry_shares else 0.0
+                    base = (entry_amount + entry_cost) * sold_ratio
+                    pnl = amount - exit_cost - base
                     ret = pnl / base if base > 0 else 0.0
                     trade_returns.append(ret)
                     result.trades.append(
                         {
                             "entry_date": dates.iloc[entry_index].strftime("%Y-%m-%d"),
                             "entry_price": round(entry_price, 4),
-                            "shares": int(shares),
+                            "shares": int(sell_qty),
                             "exit_date": date_text,
                             "exit_price": round(exit_price, 4),
                             "exit_reason": reason,
                             "hold_days": int(index - entry_index),
                             "pnl": round(pnl, 2),
                             "return_pct": round(ret, 4),
-                            "cost": round(entry_cost + exit_cost, 2),
+                            "cost": round(entry_cost * sold_ratio + exit_cost, 2),
                             "stop_price": round(stop_price, 4),
                             "target_price": round(target_price, 4),
                             "gap_moves": list(gap_moves),
                         }
                     )
-                    shares = 0
-                    pending_exit = False
-                    pending_note = ""
-                    gap_moves = []
+                    entry_amount -= entry_amount * sold_ratio
+                    entry_cost -= entry_cost * sold_ratio
+                    entry_shares -= sell_qty
+                    shares -= sell_qty
+                    if shares <= 0:
+                        shares = 0
+                        entry_shares = 0
+                        entry_index = -1
+                        last_buy_index = -1
+                        entry_price = 0.0
+                        entry_amount = 0.0
+                        entry_cost = 0.0
+                        stop_price = 0.0
+                        target_price = 0.0
+                        pending_exit = False
+                        pending_note = ""
+                        gap_moves = []
+                    else:
+                        # 还有剩余持仓：离场指令延后到下一根 bar 继续卖
+                        pending_exit = True
+                        pending_note = reason
                     break
                 else:
                     if blocked is not None:
@@ -809,6 +1093,9 @@ def simulate_trades(
                 "exit_date": dates.iloc[final_index].strftime("%Y-%m-%d"),
                 "exit_price": round(final_price, 4),
                 "exit_reason": "期末平仓",
+                # 期末清算是**记账口径**（把浮盈落袋），不是真实可成交的卖出，
+                # 因此不受当日流动性上限约束；用这个标记区分。
+                "forced_liquidation": True,
                 "hold_days": int(final_index - entry_index),
                 "pnl": round(pnl, 2),
                 "return_pct": round(ret, 4),
@@ -823,6 +1110,15 @@ def simulate_trades(
             equity_values[-1] = cash
 
     result.equity_values = equity_values
+    result.fill_model = {
+        "volume_participation": rules.volume_participation,
+        "limit_queue_ratio": rules.limit_queue_ratio,
+        "max_queue_days": rules.max_queue_days,
+        # 是否启用了"部分成交/排队"限制（两个开关任一生效即为 True）
+        "partial_fills": bool(
+            rules.volume_participation > 0 or rules.limit_queue_ratio > 0
+        ),
+    }
     result.equity_curve = build_equity_curve(frame, equity_values, start_index)
     result.final_equity = cash
     result.total_return = (cash / initial_cash - 1.0) if initial_cash else 0.0
@@ -847,6 +1143,8 @@ def buy_and_hold(
     ticker: str = "",
     stock_name: str = "",
     start_index: int = 0,
+    atr_values: Sequence[float] | None = None,
+    gap_map: dict[int, dict[str, Any]] | None = None,
 ) -> SimulationResult:
     """买入持有基准：用同一套成本模型与撮合规则跑一次全仓持有。"""
     base_rules = rules or ExecutionRules()
@@ -870,4 +1168,6 @@ def buy_and_hold(
         ticker=ticker,
         stock_name=stock_name,
         start_index=start_index,
+        atr_values=atr_values,
+        gap_map=gap_map,
     )

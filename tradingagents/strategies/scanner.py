@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+
+from tradingagents.timeutil import now_cn
 
 from .base import (
     CONSENSUS_NET_THRESHOLD,
@@ -18,6 +22,7 @@ from .base import (
 )
 from .classic import ALL_STRATEGIES, DEFAULT_STRATEGY_KEYS
 from .families import aggregate_by_family, family_label, family_of
+from .panel import IndicatorPanel, use_panel
 
 
 def _select_strategies(strategy_keys: list[str] | None) -> tuple[list, list[str]]:
@@ -56,7 +61,7 @@ def scan_all_strategies(
     """对单只股票运行选中的策略（默认核心组合），返回结构化结果。"""
     from tradingagents.services.backtest import _load_prices
 
-    end = datetime.now()
+    end = now_cn()
     if end_date:
         try:
             end = datetime.strptime(str(end_date)[:10], "%Y-%m-%d")
@@ -69,25 +74,32 @@ def scan_all_strategies(
     if frame is None or len(frame) < 30:
         raise ValueError(f"行情数据不足，无法扫描策略：{ticker}")
 
+    # 数据降级（例如只有不复权行情）必须随扫描结果一起交给调用方，
+    # 否则 LLM 会把"跨除权日的不连续价格"当成真实走势。
+    data_warnings = list(frame.attrs.get("warnings") or [])
+
     funcs, selected_keys = _select_strategies(strategy_keys)
     signals: list[StrategySignal] = []
-    for func in funcs:
-        try:
-            signals.append(func(frame))
-        except Exception as exc:  # 单个策略异常不影响整体扫描
-            signals.append(
-                StrategySignal(
-                    key=getattr(func, "__name__", "unknown"),
-                    name=getattr(func, "__name__", "unknown"),
-                    category="unknown",
-                    triggered=False,
-                    direction="neutral",
-                    score=0,
-                    summary=f"策略计算失败：{type(exc).__name__}",
-                    reasons=[str(exc)],
-                    metrics={},
+    # 指标面板：多个策略共享同一份 MA/EMA/RSI/ATR，避免重复计算。
+    panel = IndicatorPanel(frame)
+    with use_panel(panel):
+        for func in funcs:
+            try:
+                signals.append(func(frame))
+            except Exception as exc:  # 单个策略异常不影响整体扫描
+                signals.append(
+                    StrategySignal(
+                        key=getattr(func, "__name__", "unknown"),
+                        name=getattr(func, "__name__", "unknown"),
+                        category="unknown",
+                        triggered=False,
+                        direction="neutral",
+                        score=0,
+                        summary=f"策略计算失败：{type(exc).__name__}",
+                        reasons=[str(exc)],
+                        metrics={},
+                    )
                 )
-            )
 
     signals.sort(key=lambda s: (s.triggered, s.score), reverse=True)
     bullish = [
@@ -137,6 +149,20 @@ def scan_all_strategies(
         "recent_low20": round(float(frame["Low"].iloc[-21:].min()), 2),
     }
 
+    # 数据溯源：记录这次策略扫描用的行情截止日与启用的策略数
+    try:
+        from tradingagents.services.provenance import record
+
+        record(
+            "策略扫描",
+            detail=f"{ticker} · {len(selected_keys)} 个策略",
+            data_date=frame["Date"].iloc[-1].strftime("%Y-%m-%d"),
+            rows=int(len(signals)),
+            status="ok",
+        )
+    except Exception:  # pragma: no cover - 溯源失败不影响扫描
+        pass
+
     return {
         "success": True,
         "ticker": ticker,
@@ -160,6 +186,7 @@ def scan_all_strategies(
             "total": len(signals),
         },
         "selected_strategies": selected_keys,
+        "data_warnings": data_warnings,
         "signals": [
             {**signal.to_dict(), "family": family_of(signal.key),
              "family_label": family_label(family_of(signal.key))}
@@ -187,6 +214,11 @@ def format_strategy_report(result: dict) -> str:
         f" · RSI {price.get('rsi', '-')} · 量比 {price.get('volume_ratio', '-')}",
         "",
     ]
+    data_warnings = result.get("data_warnings") or []
+    if data_warnings:
+        lines.append("### 数据质量提示")
+        lines.extend(f"- {item}" for item in data_warnings)
+        lines.append("")
 
     triggered = [s for s in result.get("signals", []) if s.get("triggered")]
     watch = [s for s in result.get("signals", []) if not s.get("triggered")][:5]
@@ -216,54 +248,80 @@ def format_strategy_report(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _scan_one(
+    ticker: str,
+    end_date: str | None,
+    strategy_keys: list[str] | None,
+) -> dict:
+    """扫描单只股票；异常转成结构化错误，不中断整批。"""
+    try:
+        result = scan_all_strategies(ticker, end_date, strategy_keys)
+        summary = result["summary"]
+        triggered_signals = [
+            s for s in result["signals"] if s["triggered"]
+        ]
+        return {
+            "ticker": ticker,
+            "as_of": result["as_of"],
+            "close": result["price"]["close"],
+            "change_pct": result["price"]["change_pct"],
+            "consensus": summary["consensus"],
+            "strength": summary["strength"],
+            "triggered": summary["triggered"],
+            "family_count": summary.get("family_count", 0),
+            "bullish": summary["bullish"],
+            "bearish": summary["bearish"],
+            "data_warnings": result.get("data_warnings") or [],
+            "top": [s["name"] for s in triggered_signals][:3],
+            "top_signals": [
+                {
+                    "key": s.get("key"),
+                    "name": s.get("name"),
+                    "family": s.get("family"),
+                    "family_label": s.get("family_label"),
+                    "direction": s.get("direction"),
+                    "score": s.get("score"),
+                    "summary": s.get("summary"),
+                    "reasons": (s.get("reasons") or [])[:2],
+                }
+                for s in triggered_signals[:3]
+            ],
+        }
+    except Exception as exc:
+        return {
+            "ticker": ticker,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
 def scan_watchlist(
     tickers: list[str],
     end_date: str | None = None,
     strategy_keys: list[str] | None = None,
 ) -> list[dict]:
-    """批量扫描自选股，返回每只股票的简要结果。"""
-    results = []
-    for ticker in tickers:
-        try:
-            result = scan_all_strategies(ticker, end_date, strategy_keys)
-            summary = result["summary"]
-            triggered_signals = [
-                s for s in result["signals"] if s["triggered"]
-            ]
-            results.append(
-                {
-                    "ticker": ticker,
-                    "as_of": result["as_of"],
-                    "close": result["price"]["close"],
-                    "change_pct": result["price"]["change_pct"],
-                    "consensus": summary["consensus"],
-                    "strength": summary["strength"],
-                    "triggered": summary["triggered"],
-                    "family_count": summary.get("family_count", 0),
-                    "bullish": summary["bullish"],
-                    "bearish": summary["bearish"],
-                    "top": [s["name"] for s in triggered_signals][:3],
-                    "top_signals": [
-                        {
-                            "key": s.get("key"),
-                            "name": s.get("name"),
-                            "family": s.get("family"),
-                            "family_label": s.get("family_label"),
-                            "direction": s.get("direction"),
-                            "score": s.get("score"),
-                            "summary": s.get("summary"),
-                            "reasons": (s.get("reasons") or [])[:2],
-                        }
-                        for s in triggered_signals[:3]
-                    ],
-                }
-            )
-        except Exception as exc:
-            results.append(
-                {
-                    "ticker": ticker,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
+    """批量扫描自选股，返回每只股票的简要结果。
+
+    WHY 并行：单只股票默认策略约 1s，50 只串行要 50s+，而瓶颈是取数
+    （本地 SQLite / 网络）与 pandas 计算，适合有界线程池。并发度可用
+    ``WATCHLIST_SCAN_WORKERS`` 调整（默认 4），避免打爆数据源。
+    """
+    symbols = [str(ticker) for ticker in tickers or [] if ticker]
+    if not symbols:
+        return []
+    try:
+        workers = max(1, int(os.getenv("WATCHLIST_SCAN_WORKERS", "4")))
+    except ValueError:
+        workers = 4
+    workers = min(workers, len(symbols))
+    if workers == 1:
+        results = [_scan_one(t, end_date, strategy_keys) for t in symbols]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(
+                pool.map(
+                    lambda ticker: _scan_one(ticker, end_date, strategy_keys),
+                    symbols,
+                )
             )
     results.sort(
         key=lambda r: (

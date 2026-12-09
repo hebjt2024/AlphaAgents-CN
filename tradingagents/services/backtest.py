@@ -231,6 +231,7 @@ def run_backtest(
         },
         "cost_model": cost_model.to_dict(),
         "execution_rules": rules.to_dict(),
+        "fill_model": result.fill_model,
         "warnings": list(frame.attrs.get("warnings") or []),
     }
 

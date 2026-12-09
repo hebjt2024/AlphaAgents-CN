@@ -76,6 +76,7 @@ from .report_store import (
     delete_report,
     get_report,
     init_db,
+    list_report_summaries,
     list_reports,
     save_report,
 )
@@ -121,6 +122,7 @@ __all__ = [
     "init_db",
     "save_report",
     "list_reports",
+    "list_report_summaries",
     "get_report",
     "delete_report",
     "save_briefing",

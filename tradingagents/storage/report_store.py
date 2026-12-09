@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -58,7 +59,28 @@ def _connect():
         conn.close()
 
 
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
+
+
 def init_db() -> None:
+    """建表（每个数据库路径只执行一次）。
+
+    WHY 缓存：此前每个存储调用都会 ``CREATE TABLE IF NOT EXISTS`` +
+    ``PRAGMA table_info``；鉴权、报告列表等高频路径每个请求都会触发，
+    在 DELETE 日志模式下还会反复争抢写锁。
+    """
+    path = str(db_path())
+    if path in _INITIALIZED_DBS:
+        return
+    with _INIT_LOCK:
+        if path in _INITIALIZED_DBS:
+            return
+        _initialize_schema()
+        _INITIALIZED_DBS.add(path)
+
+
+def _initialize_schema() -> None:
     with _connect() as conn:
         conn.execute(
             """
@@ -172,6 +194,42 @@ def list_reports(
     with _connect() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [_row_to_dict(row) for row in rows]
+
+
+def list_report_summaries(
+    ticker: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    owner: str | None = None,
+) -> list[dict[str, Any]]:
+    """报告列表的轻量查询：不读取/解析 reports_json 与 meta_json。
+
+    WHY：``list_reports`` 每个请求都会 ``SELECT *`` 并把最多 200 条报告的
+    完整正文 JSON 解析一遍，返回体可达数 MB；列表页只需要元信息。
+    """
+    init_db()
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    clauses = []
+    params: list[Any] = []
+    if ticker:
+        clauses.append("ticker = ?")
+        params.append(ticker)
+    if owner is not None:
+        clauses.append("owner = ?")
+        params.append(str(owner))
+    sql = (
+        "SELECT id, ticker, trade_date, decision, "
+        "SUBSTR(COALESCE(decision_text, ''), 1, 500) AS decision_text, "
+        "source, owner, created_at FROM reports"
+    )
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
+    with _connect() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(row) for row in rows]
 
 
 def get_report(

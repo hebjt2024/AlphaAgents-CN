@@ -83,7 +83,9 @@ def _weights(positions: list[dict[str, Any]], equity: float) -> dict[str, float]
 def _close_matrix(
     tickers: list[str], lookback: int
 ) -> tuple[pd.DataFrame, dict[str, str]]:
-    end = date.today()
+    from tradingagents.timeutil import today_cn
+
+    end = today_cn()
     start = end - timedelta(days=int(lookback * 1.8))
     closes: dict[str, pd.Series] = {}
     errors: dict[str, str] = {}
@@ -331,6 +333,41 @@ def suggest_rebalance(
     }
 
 
+def _portfolio_return_series(
+    closes: pd.DataFrame,
+    weights: dict[str, float],
+) -> tuple[pd.Series, pd.Series]:
+    """按"可用权重"计算组合收益序列，返回 ``(收益, 覆盖率)``。
+
+    口径（与 :func:`portfolio_risk_report` 一致）：
+
+    * **停牌日**用前值填充 → 收益为 0（持仓市值确实没变）；
+    * **上市前**保持缺失 → 当天按已有数据的持仓重新归一，而不是给它记 0 收益。
+      旧实现统一 ``fillna(0)``，等于给这些日子白送一份"零波动"，系统性低估
+      组合波动率、Beta 与相关性。
+    """
+    available = [code for code in weights if code in closes.columns]
+    if not available:
+        empty = pd.Series(dtype=float)
+        return empty, empty
+    weight_vector = np.array([weights[code] for code in available])
+    prices = closes[available].ffill()
+    returns = prices.pct_change().dropna(how="all")
+    if returns.empty:
+        empty = pd.Series(dtype=float)
+        return empty, empty
+    weighted = returns.mul(weight_vector, axis=1)
+    covered_weight = weighted.notna().mul(weight_vector, axis=1).sum(axis=1)
+    total_weight = float(weight_vector.sum()) or 1.0
+    portfolio_returns = (
+        weighted.sum(axis=1, min_count=1) / covered_weight.replace(0, np.nan)
+    ).fillna(0.0)
+    coverage = (covered_weight / total_weight).clip(0.0, 1.0)
+    return pd.Series(portfolio_returns, index=returns.index), pd.Series(
+        coverage, index=returns.index
+    )
+
+
 def portfolio_risk_report(
     account: str | None = None,
     *,
@@ -380,12 +417,18 @@ def portfolio_risk_report(
     if len(available) < len(weights):
         warnings.append("部分持仓缺少历史数据，风险指标按剩余标的重新归一")
 
-    returns = closes[available].pct_change().dropna(how="all").fillna(0)
-    if len(returns) < 30:
+    # 收益序列口径：停牌按前值（收益 0），上市前保持缺失并按可用权重归一。
+    asset_returns = closes[available].ffill().pct_change().dropna(how="all")
+    portfolio_returns, coverage_ratio = _portfolio_return_series(
+        closes[available], {code: available_weights[code] for code in available}
+    )
+    if len(portfolio_returns) < 30:
         warnings.append("有效收益样本少于 30 天，风险指标仅供参考")
-    weight_vector = np.array([available_weights[code] for code in available])
-    portfolio_returns = returns[available].values @ weight_vector
-    portfolio_returns = pd.Series(portfolio_returns, index=returns.index)
+    if len(portfolio_returns) and float(coverage_ratio.min()) < 0.999:
+        warnings.append(
+            f"部分交易日存在未上市/无行情的持仓（最低覆盖率 "
+            f"{float(coverage_ratio.min()):.0%}），这些日子已按可用权重重新归一"
+        )
     n = len(portfolio_returns)
     annual_return = (
         float((1 + portfolio_returns).prod() ** (TRADING_DAYS / n) - 1)
@@ -412,8 +455,13 @@ def portfolio_risk_report(
     tracking_error = None
     alpha = None
     if benchmark_returns is not None and len(benchmark_returns) >= 30:
+        # 只用"所有持仓都有数据"的日子算 Beta/相关性：把未上市的日子
+        # 也算进来，等于用一个不存在的组合跟指数做回归。
         aligned = pd.concat(
-            [portfolio_returns.rename("portfolio"), benchmark_returns.rename("benchmark")],
+            [
+                portfolio_returns.where(coverage_ratio >= 0.999).rename("portfolio"),
+                benchmark_returns.rename("benchmark"),
+            ],
             axis=1,
             join="inner",
         ).dropna()
@@ -431,7 +479,7 @@ def portfolio_risk_report(
                 alpha = annual_return - (risk_free + beta * (bench_annual - risk_free))
 
     hhi = sum(weight * weight for weight in weights.values())
-    contributions = _risk_contributions(returns, available_weights)
+    contributions = _risk_contributions(asset_returns, available_weights)
     sector_weights: dict[str, float] = {}
     for item in positions:
         code = normalize_code(str(item.get("ticker") or ""))
@@ -442,8 +490,15 @@ def portfolio_risk_report(
 
     metrics = {
         "period_days": n,
-        "start_date": returns.index[0].strftime("%Y-%m-%d") if n else "",
-        "end_date": returns.index[-1].strftime("%Y-%m-%d") if n else "",
+        # 数据覆盖率：有多少交易日的持仓全部有行情（上市前/长期停牌会拉低它）
+        "min_coverage": (
+            round(float(coverage_ratio.min()), 4) if len(coverage_ratio) else None
+        ),
+        "avg_coverage": (
+            round(float(coverage_ratio.mean()), 4) if len(coverage_ratio) else None
+        ),
+        "start_date": portfolio_returns.index[0].strftime("%Y-%m-%d") if n else "",
+        "end_date": portfolio_returns.index[-1].strftime("%Y-%m-%d") if n else "",
         "equity": round(equity, 2),
         "annual_return": round(annual_return, 6),
         "annual_volatility": round(volatility, 6),

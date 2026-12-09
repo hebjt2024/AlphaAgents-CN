@@ -28,6 +28,7 @@ from datetime import datetime
 from typing import Any
 
 from .report_store import _connect, init_db
+from .schema import once_per_db
 
 #: 记忆角色白名单。与 ``tradingagents/graph/reflection.py`` 的
 #: ``MEMORY_ROLES``、``tradingagents/graph/trading_graph.py`` 的记忆实例一一对应。
@@ -40,6 +41,7 @@ MEMORY_ROLES: tuple[str, ...] = (
 )
 
 
+@once_per_db
 def _init_memories() -> None:
     """幂等创建 ``agent_memories`` 表与索引。"""
     init_db()

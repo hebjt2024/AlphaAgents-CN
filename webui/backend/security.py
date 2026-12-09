@@ -32,6 +32,7 @@ import secrets
 
 from fastapi import Request
 from fastapi.security import APIKeyHeader, HTTPBearer
+from starlette.concurrency import run_in_threadpool
 
 from webui.backend.api_config import load_config
 from webui.backend.errors import AuthError, ForbiddenError
@@ -148,8 +149,12 @@ def verify_api_key(request: Request) -> None:
 
 
 async def require_api_key(request: Request) -> None:
-    """FastAPI 依赖：``dependencies=[Depends(require_api_key)]``。"""
-    verify_api_key(request)
+    """FastAPI 依赖：``dependencies=[Depends(require_api_key)]``。
+
+    会话查询会访问 SQLite（并可能写 ``last_seen_at``），必须在工作线程
+    执行；直接在事件循环里做会让所有并发请求排在这一个同步调用后面。
+    """
+    await run_in_threadpool(verify_api_key, request)
 
 
 async def current_user(request: Request) -> dict[str, str]:

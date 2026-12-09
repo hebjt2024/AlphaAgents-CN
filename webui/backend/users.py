@@ -23,10 +23,11 @@ import logging
 import os
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timedelta
 from typing import Any
 
-from tradingagents.storage.report_store import _connect, init_db
+from tradingagents.storage.report_store import _connect, db_path, init_db
 from webui.backend.api_config import load_config
 
 logger = logging.getLogger(__name__)
@@ -34,8 +35,27 @@ logger = logging.getLogger(__name__)
 ROLES = ("admin", "analyst", "viewer")
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
 
+_USERS_INIT_LOCK = threading.Lock()
+_USERS_INITIALIZED: set[str] = set()
+
 
 def _init_users() -> None:
+    """建用户/会话表（每个数据库路径只执行一次）。
+
+    此前每个鉴权请求都会执行 4 条 DDL + PRAGMA；在 DELETE 日志模式下
+    这会反复获取写锁，单个浏览器标签页就能拖慢其他请求。
+    """
+    path = str(db_path())
+    if path in _USERS_INITIALIZED:
+        return
+    with _USERS_INIT_LOCK:
+        if path in _USERS_INITIALIZED:
+            return
+        _init_users_schema()
+        _USERS_INITIALIZED.add(path)
+
+
+def _init_users_schema() -> None:
     init_db()
     with _connect() as conn:
         conn.execute(
@@ -319,10 +339,22 @@ def get_session_user(token: str) -> dict[str, Any] | None:
             return None
         if not bool(row["enabled"]):
             return None
-        conn.execute(
-            "UPDATE sessions SET last_seen_at = ? WHERE token = ?",
-            (now.isoformat(timespec="seconds"), str(token)),
-        )
+        # 每个请求都写库会让 DELETE 日志模式下的写锁成为瓶颈；
+        # last_seen_at 只需要分钟级精度，60 秒内不重复写。
+        stale = True
+        try:
+            previous = row["last_seen_at"]
+            if previous:
+                stale = (
+                    now - datetime.fromisoformat(str(previous))
+                ).total_seconds() >= 60
+        except (TypeError, ValueError):
+            stale = True
+        if stale:
+            conn.execute(
+                "UPDATE sessions SET last_seen_at = ? WHERE token = ?",
+                (now.isoformat(timespec="seconds"), str(token)),
+            )
     return {
         "username": row["username"],
         "role": row["role"],

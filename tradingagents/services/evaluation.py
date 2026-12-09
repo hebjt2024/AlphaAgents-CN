@@ -33,6 +33,7 @@ WHY：项目此前只能"生成研究"，不能"回答研究对不对"。``stora
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterable, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -53,42 +54,92 @@ DEFAULT_HORIZONS: tuple[int, ...] = (5, 10, 20)
 
 #: 决策 → 方向。方向决定"涨算对"还是"跌算对"。
 #: BUY/OVERWEIGHT → long；SELL/UNDERWEIGHT → short；HOLD → flat。
-_LONG_WORDS = ("buy", "overweight", "买入", "增持", "建仓", "超配", "高配", "看多")
-_SHORT_WORDS = ("sell", "underweight", "卖出", "减持", "清仓", "减配", "低配", "看空")
-_HOLD_WORDS = ("hold", "持有", "观望", "维持", "中性", "neutral")
 
 
 # ---------------------------------------------------------------------------
 # 决策归一化
 # ---------------------------------------------------------------------------
+#: 否定词：出现在决策词前同一分句内时，该决策词不参与结论判定。
+_NEGATION_RE = re.compile(
+    r"不建议|不要|避免|暂不|不宜|不能|不得|无需|别买|别卖|别追|别碰|"
+    r"do\s+not|don['’]t|avoid|not\s+recommend",
+    re.IGNORECASE,
+)
+
+#: 决策词 → 归一化结果。顺序无关；匹配位置取最靠后的未否定项。
+_DECISION_ALIASES: tuple[tuple[str, str], ...] = (
+    ("OVERWEIGHT", "OVERWEIGHT"),
+    ("UNDERWEIGHT", "UNDERWEIGHT"),
+    ("BUY", "BUY"),
+    ("SELL", "SELL"),
+    ("HOLD", "HOLD"),
+    ("超配", "OVERWEIGHT"),
+    ("高配", "OVERWEIGHT"),
+    ("低配", "UNDERWEIGHT"),
+    ("减配", "UNDERWEIGHT"),
+    ("买入", "BUY"),
+    ("增持", "BUY"),
+    ("建仓", "BUY"),
+    ("看多", "BUY"),
+    ("卖出", "SELL"),
+    ("减持", "SELL"),
+    ("清仓", "SELL"),
+    ("看空", "SELL"),
+    ("持有", "HOLD"),
+    ("观望", "HOLD"),
+    ("中性", "HOLD"),
+)
+
+_NEUTRAL_PHRASES = ("暂不形成方向判断", "不形成方向判断", "暂缓交易", "核心数据不足")
+
+
+def _alias_positions(text: str, token: str) -> list[int]:
+    """返回决策词在文本中的出现位置；英文按词边界匹配，避免 BUYER 之类误判。"""
+    if token.isascii():
+        pattern = re.compile(
+            rf"(?<![A-Za-z]){re.escape(token)}(?![A-Za-z])", re.IGNORECASE
+        )
+        return [match.start() for match in pattern.finditer(text)]
+    return [match.start() for match in re.finditer(re.escape(token), text)]
+
+
 def normalize_decision(raw: object) -> str:
     """
     把决策文本归一化到 ``BUY`` / ``OVERWEIGHT`` / ``HOLD`` / ``UNDERWEIGHT`` /
     ``SELL`` 之一；无法识别时返回 ``"UNKNOWN"``。
 
-    WHY 不直接用 ``graph/signal_processing.py``：评估服务要能独立运行
-    （例如离线跑历史报告），不应该把整个 LangGraph 依赖拖进来。
+    WHY 取"最靠后的未否定决策词"：LLM 正文里常出现"虽然不建议买入，但综合
+    判断应减持"。按第一个出现词判定会把结论判成 BUY；忽略否定词则会把
+    "不建议买入"判成 BUY。这里同时处理位置与否定语义，与
+    ``services/decision_schema.py`` 的口径保持一致。
     """
     if raw is None:
         return "UNKNOWN"
     text = str(raw).strip()
     if not text:
         return "UNKNOWN"
-    upper = text.upper()
-    for word in ("OVERWEIGHT", "UNDERWEIGHT", "BUY", "SELL", "HOLD"):
-        if word in upper:
-            return word
-    lowered = text.lower()
-    for word in _LONG_WORDS:
-        if word in lowered:
-            return "OVERWEIGHT" if word in ("超配", "高配", "overweight") else "BUY"
-    for word in _SHORT_WORDS:
-        if word in lowered:
-            return "UNDERWEIGHT" if word in ("低配", "减配", "underweight") else "SELL"
-    for word in _HOLD_WORDS:
-        if word in lowered:
-            return "HOLD"
-    return "UNKNOWN"
+    if any(phrase in text for phrase in _NEUTRAL_PHRASES):
+        return "HOLD"
+
+    candidates: list[tuple[int, str]] = []
+    for token, decision in _DECISION_ALIASES:
+        for position in _alias_positions(text, token):
+            candidates.append((position, decision))
+    if not candidates:
+        return "UNKNOWN"
+
+    candidates.sort(key=lambda item: item[0])
+    negated = False
+    for position, decision in reversed(candidates):
+        # 否定作用域只到最近的分句边界：否则"不建议买入，但应减持"会把
+        # 后一个分句的"减持"也误判成被否定。
+        prefix = text[max(0, position - 24) : position]
+        clause = re.split(r"[，。；！？,;.!?\n]", prefix)[-1]
+        if _NEGATION_RE.search(clause):
+            negated = True
+            continue
+        return decision
+    return "HOLD" if negated else "UNKNOWN"
 
 
 def decision_direction(decision: str) -> str:
@@ -133,6 +184,8 @@ def _normalize_frame(frame: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("行情数据缺少 Date/Close 列")
     data["Date"] = pd.to_datetime(data["Date"], errors="coerce")
     data["Close"] = pd.to_numeric(data["Close"], errors="coerce")
+    if "Open" in data.columns:
+        data["Open"] = pd.to_numeric(data["Open"], errors="coerce")
     data = data.dropna(subset=["Date", "Close"])
     data = data[data["Close"] > 0]
     data = data.sort_values("Date").drop_duplicates(subset=["Date"], keep="last")
@@ -215,8 +268,11 @@ def evaluate_decision(
         "normalized_decision": normalized,
         "direction": direction,
         "entry_date": parsed_entry.isoformat() if parsed_entry else str(entry_date or ""),
+        "execution_date": None,
         "entry_price": None,
         "entry_index": None,
+        "signal_index": None,
+        "entry_rule": "",
         "horizons": {},
         "correct": None,
         "correct_horizons": 0,
@@ -258,21 +314,48 @@ def evaluate_decision(
         row["notes"].append("行情数据为空")
         return row
 
-    index = _entry_index(data["Date"], parsed_entry)
-    if index is None:
+    signal_index = _entry_index(data["Date"], parsed_entry)
+    if signal_index is None:
         row["notes"].append("决策日之前没有可用行情")
         return row
 
-    entry_price = float(data["Close"].iloc[index])
-    row["entry_index"] = index
-    row["entry_price"] = entry_price
-
     dates = data["Date"]
     closes = data["Close"].astype(float)
+    row["signal_index"] = signal_index
+
+    # 决策在 signal 日收盘后形成，最早只能在**下一交易日开盘**成交。
+    # 旧实现直接用决策日收盘价作为入场价，等于假设"看到收盘价后还能按
+    # 该收盘价买入"，系统性高估命中率与收益。
+    execution_index = signal_index + 1
+    entry_price: float | None = None
+    entry_index = signal_index
+    entry_rule = "signal_close_fallback"
+    if execution_index < len(data):
+        row["execution_date"] = dates.iloc[execution_index].date().isoformat()
+        open_value = None
+        if "Open" in data.columns:
+            open_value = data["Open"].iloc[execution_index]
+        if open_value is not None and not pd.isna(open_value) and float(open_value) > 0:
+            entry_price = float(open_value)
+            entry_index = execution_index
+            entry_rule = "next_open"
+    if entry_price is None:
+        # 没有下一根 bar（或缺少有效开盘价）：只能用决策日收盘价兜底，
+        # 这仍有轻微未来函数，必须在结果里如实标注。
+        entry_price = float(closes.iloc[signal_index])
+        entry_index = signal_index
+        row["notes"].append(
+            "缺少下一交易日有效开盘价，入场价退化为决策日收盘价（存在轻微未来函数）"
+        )
+    row["entry_index"] = entry_index
+    row["entry_price"] = entry_price
+    row["entry_rule"] = entry_rule
 
     for horizon in horizons:
-        exit_index = index + horizon
-        if exit_index >= len(data):
+        # 离场日与旧口径保持一致（决策日 + horizon 个交易日），只把入场
+        # 从"决策日收盘"改为"次日开盘"，从而不改变前瞻窗口的日历定义。
+        exit_index = signal_index + horizon
+        if exit_index >= len(data) or entry_index > exit_index:
             row["horizons"][str(horizon)] = {
                 "horizon": horizon,
                 "available": False,
@@ -346,7 +429,8 @@ def effective_sample_size(rows: Iterable[dict[str, Any]], horizon: int) -> int:
         horizon_data = (row.get("horizons") or {}).get(str(horizon)) or {}
         if not horizon_data.get("available"):
             continue
-        start = _parse_date(row.get("entry_date"))
+        # 有效样本应从**实际建仓日**起算（次日开盘），而不是决策日。
+        start = _parse_date(row.get("execution_date") or row.get("entry_date"))
         end = _parse_date(horizon_data.get("exit_date"))
         if start is None or end is None:
             continue

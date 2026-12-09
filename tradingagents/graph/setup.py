@@ -230,6 +230,7 @@ from tradingagents.agents import *
 # AgentState 包含的字段：messages, company_of_interest, trade_date,
 # investment_debate_state, risk_debate_state, market_report, ...
 from tradingagents.agents.utils.agent_states import AgentState
+from tradingagents.services.provenance import record_tool_call
 
 # 条件逻辑类：提供条件边的路由判断函数
 # ConditionalLogic 包含 should_continue_market, should_continue_debate 等方法，
@@ -305,6 +306,8 @@ def _execute_tool_calls(tool_node, ai_message) -> list[ToolMessage]:
             try:
                 output = tool.invoke(args)
                 content = output if isinstance(output, str) else str(output)
+                # 数据溯源：把这次取数记下来，报告里能对上"哪个数字来自哪次取数"
+                record_tool_call(name, args, content)
             except Exception as exc:
                 content = f"工具执行失败：{type(exc).__name__}: {exc}"
                 logger.warning("工具 %s 执行失败：%s: %s", name, type(exc).__name__, exc)

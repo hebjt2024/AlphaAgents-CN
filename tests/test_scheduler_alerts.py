@@ -43,7 +43,9 @@ class SchedulerAlertTests(unittest.TestCase):
             ) as mocked,
         ):
             scheduler._run_alerts_once()
-        mocked.assert_called_once_with(only_triggered=True)
+        # owner=None：定时任务是系统级作业，扫描**所有用户**的自选股
+        # （WebUI 的用户级接口则按当前用户过滤）。
+        mocked.assert_called_once_with(only_triggered=True, owner=None)
 
 
 if __name__ == "__main__":

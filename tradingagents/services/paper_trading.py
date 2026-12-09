@@ -31,7 +31,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from datetime import datetime
 from typing import Any
 
 import pandas as pd
@@ -86,7 +85,9 @@ _RENAME_COLUMNS = {
 def _date_text(value: Any) -> str:
     """把任意日期输入规范化为 ``YYYY-MM-DD`` 字符串。"""
     if value is None:
-        return datetime.now().strftime("%Y-%m-%d")
+        from tradingagents.timeutil import today_cn
+
+        return today_cn().isoformat()
     if isinstance(value, str):
         return value[:10]
     return pd.Timestamp(value).strftime("%Y-%m-%d")

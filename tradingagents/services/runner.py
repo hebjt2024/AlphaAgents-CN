@@ -29,8 +29,21 @@ def run_analysis(
 
     try:
         with ANALYSIS_LOCK:
-            graph = TradingAgentsGraph(config=cfg)
-            final_state, decision = graph.propagate(ticker, trade_date, horizon)
+            # 数据溯源：采集本次分析实际用到的数据源（工具调用 + 行情取数）
+            from tradingagents.services.provenance import (
+                render_markdown,
+                start_run,
+                stop_run,
+            )
+
+            start_run()
+            try:
+                graph = TradingAgentsGraph(config=cfg)
+                final_state, decision = graph.propagate(ticker, trade_date, horizon)
+            finally:
+                provenance_entries = stop_run()
+            if isinstance(final_state, dict):
+                final_state["data_provenance"] = provenance_entries
     except Exception as exc:
         append_audit_event(
             action=f"分析失败：{ticker}",
@@ -204,6 +217,10 @@ def run_analysis(
         "decision_plan": format_decision_plan(decision_plan),
         "decision_structured": format_structured_decision(structured_decision),
     }
+    # 数据溯源：把本次分析实际用到的数据源写进报告正文（元信息里也有结构化版本）
+    provenance_markdown = render_markdown(provenance_entries)
+    if provenance_markdown:
+        reports["data_provenance"] = provenance_markdown
     if position_advice:
         reports["position_advice"] = position_advice["markdown"]
 
@@ -231,6 +248,7 @@ def run_analysis(
             "position_advice": position_advice,
             "plain_summary": plain_summary,
             "decision_validation": decision_validation,
+            "data_provenance": provenance_entries,
         },
     )
 

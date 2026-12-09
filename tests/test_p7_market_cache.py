@@ -145,6 +145,106 @@ class MarketStoreTests(unittest.TestCase):
             3,
         )
 
+    def test_qfq_drift_triggers_full_refetch(self):
+        """分红/送转后 qfq 整段平移：增量拼接头必须被识别并整段重拉。"""
+        from tradingagents.services.market_data import load_prices
+        from tradingagents.storage.market_store import (
+            load_daily_bars,
+            save_daily_bars,
+        )
+
+        save_daily_bars("600519", _frame(5), adjust="qfq", source="test")
+
+        calls: list[tuple[str, str]] = []
+
+        def drifted(code, start, end):
+            calls.append((start, end))
+            # 同一批日期整体下移 10%，模拟除权后的前复权基准
+            return _frame(30, start=9.0).to_csv(index=False)
+
+        frame = load_prices(
+            "600519", "2024-01-02", "2024-01-31", fetch=drifted
+        )
+        self.assertTrue(
+            any("基准漂移" in item for item in frame.attrs.get("warnings", []))
+        )
+        self.assertGreaterEqual(len(calls), 2, "漂移后必须整段重拉")
+        stored = load_daily_bars(
+            "600519", "2024-01-02", "2024-01-31", adjust="qfq"
+        )
+        # 2024-01-02 ~ 01-31 共 22 个工作日
+        self.assertEqual(len(stored), 22)
+        # 缓存里不应再残留漂移前的旧基准（9.0 是重拉后的首日收盘价）
+        self.assertAlmostEqual(float(stored["Close"].iloc[0]), 9.0, places=6)
+
+    def test_consistent_qfq_append_does_not_refetch(self):
+        """基准一致时只补尾部，不能因为校验而重复下载整段。"""
+        from tradingagents.services.market_data import load_prices
+        from tradingagents.storage.market_store import save_daily_bars
+
+        base = _frame(5)
+        save_daily_bars("600519", base, adjust="qfq", source="test")
+        calls: list[tuple[str, str]] = []
+
+        def consistent(code, start, end):
+            calls.append((start, end))
+            return _frame(30).to_csv(index=False)
+
+        frame = load_prices(
+            "600519", "2024-01-02", "2024-01-31", fetch=consistent
+        )
+        self.assertEqual(len(frame), 22)
+        self.assertFalse(frame.attrs.get("warnings"))
+        self.assertEqual(len(calls), 1)
+
+    def test_qfq_drift_detected_on_head_extension(self):
+        """补更早的历史时同样要校验基准：qfq 漂移会同时影响头部与尾部。"""
+        from tradingagents.services.market_data import load_prices
+        from tradingagents.storage.market_store import (
+            load_daily_bars,
+            save_daily_bars,
+        )
+
+        save_daily_bars("600519", _frame(5), adjust="qfq", source="test")
+
+        def rebased(code, start, end):
+            dates = pd.bdate_range(start, end)
+            # 2024-01-02 之后按"新基准"给价（除权后回溯重算），之前按旧基准
+            closes = [
+                9.0 if date >= pd.Timestamp("2024-01-02") else 10.0
+                for date in dates
+            ]
+            frame = pd.DataFrame(
+                {
+                    "Date": dates,
+                    "Open": closes,
+                    "High": [value + 0.5 for value in closes],
+                    "Low": [value - 0.5 for value in closes],
+                    "Close": closes,
+                    "Volume": [1000] * len(dates),
+                }
+            )
+            return frame.to_csv(index=False)
+
+        frame = load_prices(
+            "600519", "2023-12-01", "2023-12-15", fetch=rebased
+        )
+        self.assertTrue(
+            any("基准漂移" in item for item in frame.attrs.get("warnings", [])),
+            "头部补洞同样必须校验前复权基准",
+        )
+        # 旧基准的 1 月缓存必须被清掉（它整段都不可信）
+        self.assertTrue(
+            load_daily_bars(
+                "600519", "2024-01-02", "2024-01-08", adjust="qfq"
+            ).empty
+        )
+        # 补进来的 12 月数据按新基准写入
+        head = load_daily_bars(
+            "600519", "2023-12-01", "2023-12-31", adjust="qfq"
+        )
+        self.assertFalse(head.empty)
+
     def test_market_data_falls_back_to_local_when_fetch_fails(self):
         from tradingagents.services.market_data import load_prices
         from tradingagents.storage.market_store import save_daily_bars

@@ -396,15 +396,28 @@ class EvaluateDecisionTests(unittest.TestCase):
         )
         self.assertEqual(row["normalized_decision"], "BUY")
         self.assertEqual(row["direction"], "long")
-        self.assertAlmostEqual(row["entry_price"], 100.0, places=6)
+        # 决策日收盘后形成结论，最早只能在次日开盘成交（旧实现用决策日
+        # 收盘价入场，等于假设收盘后还能按该价格买入）。
+        self.assertEqual(row["entry_rule"], "next_open")
+        self.assertAlmostEqual(row["entry_price"], 100 * 1.01, places=6)
 
         five = row["horizons"]["5"]
         self.assertTrue(five["available"])
-        self.assertAlmostEqual(five["forward_return"], 1.01**5 - 1, places=5)
+        # 入场为第 1 日开盘，离场为第 5 日收盘 → 实际持有 4 个交易日涨幅
+        self.assertAlmostEqual(five["forward_return"], 1.01**4 - 1, places=5)
         self.assertTrue(five["correct"])
 
         ten = row["horizons"]["10"]
-        self.assertAlmostEqual(ten["forward_return"], 1.01**10 - 1, places=5)
+        self.assertAlmostEqual(ten["forward_return"], 1.01**9 - 1, places=5)
+
+    def test_negated_decision_is_not_treated_as_buy(self):
+        """"不建议买入"不能被评估成看多（否则命中率会被反转）。"""
+        self.assertEqual(evaluation.normalize_decision("不建议买入"), "HOLD")
+        self.assertEqual(evaluation.normalize_decision("不要卖出，继续持有"), "HOLD")
+        self.assertEqual(
+            evaluation.normalize_decision("虽然不建议买入，但综合判断应减持"),
+            "SELL",
+        )
 
     def test_sell_decision_correct_when_price_falls(self):
         closes = [100 * (0.99**index) for index in range(30)]

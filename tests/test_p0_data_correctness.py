@@ -105,6 +105,69 @@ class TencentFallbackTests(unittest.TestCase):
             akshare_adapter._UNADJUSTED_SOURCE_NOTE.startswith("# 注意:")
         )
 
+    def test_sina_volume_is_converted_to_lots(self):
+        """新浪 volume 单位是股，必须换算成手（/100）后才与东财同口径。"""
+        sina = pd.DataFrame(
+            {
+                "date": ["2024-01-02", "2024-01-03"],
+                "open": [10.0, 10.2],
+                "high": [10.6, 10.5],
+                "low": [9.9, 10.1],
+                "close": [10.5, 10.4],
+                "volume": [100_000.0, 120_000.0],
+            }
+        )
+        with (
+            patch.object(
+                akshare_adapter.ak,
+                "stock_zh_a_hist",
+                return_value=pd.DataFrame(),
+            ),
+            patch.object(
+                akshare_adapter.ak,
+                "stock_zh_a_daily",
+                return_value=sina,
+            ),
+            patch.object(
+                akshare_adapter.ak,
+                "stock_zh_a_hist_tx",
+                return_value=pd.DataFrame(),
+            ),
+        ):
+            out = akshare_adapter.get_stock_hist_with_fallback(
+                "600519", "20240101", "20240110"
+            )
+        self.assertEqual(out["成交量"].tolist(), [1000.0, 1200.0])
+
+    def test_tencent_realtime_units_are_normalized(self):
+        """腾讯实时字段的万元/亿元必须换算成元，否则告警量级差 1e4/1e8。"""
+        from tradingagents.dataflows.direct_sources import _parse_tencent_line
+
+        fields = [""] * 50
+        fields[1] = "贵州茅台"
+        fields[2] = "600519"
+        fields[3] = "1700"
+        fields[4] = "1690"
+        fields[5] = "1695"
+        fields[6] = "12345"
+        fields[31] = "10"
+        fields[32] = "0.59"
+        fields[33] = "1710"
+        fields[34] = "1680"
+        fields[37] = "1000"      # 成交额 1000 万元
+        fields[38] = "1.2"
+        fields[39] = "25"
+        fields[43] = "2"
+        fields[44] = "20000"     # 流通市值 2 万亿元
+        fields[45] = "30000"     # 总市值 3 万亿元
+        fields[46] = "8"
+        quote = _parse_tencent_line('v_sh600519="' + "~".join(fields) + '";')
+        self.assertIsNotNone(quote)
+        self.assertAlmostEqual(quote["amount"], 1000 * 1e4)
+        self.assertAlmostEqual(quote["float_market_cap"], 20000 * 1e8)
+        self.assertAlmostEqual(quote["market_cap"], 30000 * 1e8)
+        self.assertEqual(quote["units"], "cny")
+
     def test_stock_output_header_contains_source_note(self):
         """最终给 LLM 的文本头部必须包含口径提示。"""
         with (

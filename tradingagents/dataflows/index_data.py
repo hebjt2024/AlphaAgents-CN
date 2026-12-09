@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pandas as pd
@@ -106,8 +106,10 @@ def get_index_history(
     symbol: str = "000300", days: int = 400
 ) -> dict[str, Any]:
     """读取指数/ETF 基准日线，优先本地缓存。"""
+    from tradingagents.timeutil import today_cn
+
     code = str(symbol or "000300").strip() or "000300"
-    end = date.today()
+    end = today_cn()
     start = end - timedelta(days=max(30, min(int(days), 3650)))
     start_text, end_text = start.isoformat(), end.isoformat()
     warnings: list[str] = []

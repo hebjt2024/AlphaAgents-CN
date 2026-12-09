@@ -191,7 +191,9 @@ def _fetch_fund_flow(ak) -> dict[str, Any]:
 
 
 def _fetch_limit_up_industries(ak, as_of: str) -> list[dict[str, Any]]:
-    date = (as_of or datetime.now().strftime("%Y-%m-%d")).replace("-", "")
+    from tradingagents.timeutil import today_cn
+
+    date = (as_of or today_cn().isoformat()).replace("-", "")
     frame = _call(ak.stock_zt_pool_em, date=date)
     if frame is None or frame.empty or "所属行业" not in frame.columns:
         return []
@@ -280,7 +282,9 @@ def build_market_review(date: str | None = None) -> dict[str, Any]:
 
     as_of = str(breadth.get("stat_time") or "")[:10]
     if not as_of:
-        as_of = datetime.now().strftime("%Y-%m-%d")
+        from tradingagents.timeutil import today_cn
+
+        as_of = today_cn().isoformat()
 
     try:
         limit_up_industries = _fetch_limit_up_industries(ak, as_of)
@@ -333,7 +337,9 @@ def send_market_review(date: str | None = None) -> dict[str, Any]:
 
 def format_market_review_markdown(review: dict[str, Any]) -> str:
     """把复盘结果格式化为 Markdown。"""
-    as_of = review.get("as_of") or datetime.now().strftime("%Y-%m-%d")
+    from tradingagents.timeutil import today_cn
+
+    as_of = review.get("as_of") or today_cn().isoformat()
     lines = [f"## 市场复盘 {as_of}", ""]
 
     indices = review.get("indices") or []

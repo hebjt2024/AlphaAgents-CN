@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from tradingagents.timeutil import today_cn as _today_cn
+
 
 def _top_name(items: list[dict[str, Any]] | None) -> str:
     if not items:
@@ -52,7 +54,7 @@ def build_daily_briefing(date: str | None = None) -> dict[str, Any]:
     as_of = (
         review.get("as_of")
         or alerts.get("as_of")
-        or datetime.now().strftime("%Y-%m-%d")
+        or _today_cn()
     )
     warnings = list(review.get("warnings") or [])
     if errors:
@@ -76,7 +78,7 @@ def build_daily_briefing(date: str | None = None) -> dict[str, Any]:
 
 def format_daily_briefing_markdown(briefing: dict[str, Any]) -> str:
     """把每日简报格式化为 Markdown。"""
-    as_of = briefing.get("as_of") or datetime.now().strftime("%Y-%m-%d")
+    as_of = briefing.get("as_of") or _today_cn()
     summary = briefing.get("summary") or {}
     review = briefing.get("review") or {}
     alerts = briefing.get("alerts") or {}

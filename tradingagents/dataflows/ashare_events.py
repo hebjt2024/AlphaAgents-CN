@@ -22,6 +22,8 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 from dateutil.relativedelta import relativedelta
 
+from tradingagents.timeutil import today_cn
+
 from .akshare_adapter import (
     AKSHARE_BASE_DELAY,
     AKSHARE_MAX_RETRIES,
@@ -233,7 +235,7 @@ def _iso(value):
 def _parse_cutoff(curr_date):
     """解析分析日；未提供时用今天，格式非法时返回 None。"""
     if not curr_date:
-        return date.today()
+        return today_cn()
     return _to_date(curr_date)
 
 
@@ -886,7 +888,7 @@ def get_report_disclosure_calendar(ticker=None, period=None) -> dict:
         result.update({"period": "", "items": []})
         return result
 
-    today = date.today()
+    today = today_cn()
     warnings = []
 
     if period:
@@ -1051,7 +1053,7 @@ def get_lockup_expiry(ticker, months=6, today=None) -> dict:
     except ImportError as exc:
         return _failure(code, str(exc))
 
-    base_date = _to_date(today) if today else date.today()
+    base_date = _to_date(today) if today else today_cn()
     if base_date is None:
         return _failure(code, f"无法解析 today='{today}'，请使用 YYYY-MM-DD。")
 
@@ -1240,7 +1242,7 @@ def get_dividend_schedule(ticker, days=90, today=None) -> dict:
     except ImportError as exc:
         return _failure(code, str(exc))
 
-    base_date = _to_date(today) if today else date.today()
+    base_date = _to_date(today) if today else today_cn()
     if base_date is None:
         return _failure(code, f"无法解析 today='{today}'，请使用 YYYY-MM-DD。")
 
@@ -1985,7 +1987,7 @@ def build_event_calendar(ticker, days=30, today=None) -> dict:
     except ImportError as exc:
         return _failure(code, str(exc))
 
-    base_date = _to_date(today) if today else date.today()
+    base_date = _to_date(today) if today else today_cn()
     if base_date is None:
         return _failure(code, f"无法解析 today='{today}'，请使用 YYYY-MM-DD。")
 

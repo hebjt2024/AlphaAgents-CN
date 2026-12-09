@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .report_store import _connect, init_db
+from .schema import once_per_db
 
 # 任务终态：队列等待/完成判定使用
 TERMINAL_JOB_STATUSES = ("completed", "failed", "cancelled")
@@ -55,6 +56,7 @@ def _ensure_columns(conn, table: str, columns: dict[str, str]) -> None:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+@once_per_db
 def _init_jobs() -> None:
     init_db()
     with _connect() as conn:

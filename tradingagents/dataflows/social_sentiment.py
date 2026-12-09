@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
@@ -285,7 +285,9 @@ def get_social_sentiment(
             "message": f"{raw} 不是有效 A 股代码",
             "warnings": [f"{raw} 不是有效 A 股代码"],
         }
-    today = date.today().isoformat()
+    from tradingagents.timeutil import today_cn
+
+    today = today_cn().isoformat()
     if curr_date and str(curr_date)[:10] != today:
         return {
             "success": False,
@@ -375,10 +377,26 @@ def get_social_sentiment(
         if not xueqiu:
             warnings.append("雪球热度不可用（通常需要 cookie）")
 
-    heat_score = round(rank_score * 0.65 + keyword_score * 0.35, 2)
+    # 热度分只在有数据的分量上归一，避免"人气榜不可用"被当成"人气为 0"
+    # （那是"冷门股"的读数，与"数据缺失"完全不同）。
+    heat_parts: list[tuple[float, float]] = []
+    if guba_rank is not None and total_ranked:
+        heat_parts.append((rank_score, 0.65))
+    if keywords:
+        heat_parts.append((keyword_score, 0.35))
+    if heat_parts:
+        weight_sum = sum(weight for _, weight in heat_parts)
+        heat_score = round(
+            sum(value * weight for value, weight in heat_parts) / weight_sum, 2
+        )
+    else:
+        heat_score = 0.0
+        warnings.append("热度数据不可用（人气榜与概念热度均缺失），热度分 0 不代表冷门")
     keyword_sentiment = _keyword_sentiment(keywords)
     if weibo_rate is not None:
-        weibo_score = _weibo_score(weibo_rate) or 50.0
+        # 注意 `or 50.0` 会把合法的 0 分（极端负情绪）改写成中性 50。
+        weibo_score = _weibo_score(weibo_rate)
+        weibo_score = 50.0 if weibo_score is None else weibo_score
         sentiment_score = round(weibo_score * 0.7 + keyword_sentiment * 0.3, 2)
     else:
         sentiment_score = keyword_sentiment

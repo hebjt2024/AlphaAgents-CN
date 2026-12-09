@@ -468,6 +468,77 @@ WebUI 支持的 provider 默认模型：
 - 快速查看可使用“精简”流水线；长分析建议通过任务 API 启动后轮询
 - WebUI 启动分析时会同时请求 `/api/preview`，先展示规则化预览，再等待深度结果
 
+本轮新增的可调参数：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `WATCHLIST_SCAN_WORKERS` | `4` | 自选股批量扫描的并发度 |
+| `TA_QFQ_OVERLAP_DAYS` | `10` | 前复权增量同步时用于基准校验的重叠天数 |
+| `TA_QFQ_DRIFT_TOLERANCE` | `0.005` | 重叠段收盘价偏差超过该值即判定前复权基准漂移并整段重拉 |
+| `TA_TRADE_CALENDAR_PATH` | `data/trade_calendar.json` | 交易日历磁盘缓存路径（避免每次重启联网） |
+| `DATA_RESULT_MEMO_TTL` | `60` | 数据取数结果复用时长（秒） |
+
+### 5.5.1 口径回归流水线
+
+四类"结论会静默失真"的修复（qfq 拼接 / 入场价 / 显著性 / 量纲）以及撮合
+模型（部分成交 / 封板排队 / 复牌成交）被固化为一条独立流水线，CI 会单独
+跑一遍：
+
+```bash
+pytest tests/ -m regression -v
+```
+
+任何一项口径被改坏（除权拼接、次日开盘入场、重叠样本检验、备选源量纲、
+流动性上限/封板排队），这条流水线会立刻失败。
+
+另有性能护栏 `tests/test_performance_guard.py`：策略回测/寻优/滚动验证的
+耗时上限被写死为宽松阈值，O(n²) 性能回退会让 CI 直接变红。
+
+### 5.5.2 并发与多用户边界
+
+- **分析任务是全局串行的**：数据源配置、记忆与 `ANALYSIS_LOCK` 都是进程级
+  全局状态，多 worker 并发会互相覆盖。`WEBUI_ANALYSIS_WORKERS` 因此被固定
+  为 1（设置大于 1 只会打一条告警并被忽略）。
+- **自选股按用户隔离**：自选股扫描、策略预警、预警推送都只读取**当前用户**
+  的自选股；管理员可见全部。定时任务是系统级作业，会扫描所有用户。
+- **任务状态落库失败会重试并如实反馈**：写库失败时接口返回
+  `job_state_persisted=false`，而不是让任务永远停在"排队中"。
+
+### 5.5.3 撮合模型（部分成交 / 封板排队 / 复牌成交）
+
+回测撮合不再是"想成交多少就成交多少"：
+
+| 参数 | 环境变量 | 默认 | 说明 |
+|---|---|---|---|
+| `volume_participation` | `BACKTEST_VOLUME_PARTICIPATION` | `0.10` | 单笔订单最多占当日成交量的比例；超出部分排队到后续交易日 |
+| `limit_queue_ratio` | `BACKTEST_LIMIT_QUEUE_RATIO` | `0.05` | 涨停/跌停封板时能拿到的成交量比例（你在队尾）；设为 0 退回"完全买不到" |
+| `max_queue_days` | `BACKTEST_MAX_QUEUE_DAYS` | `3` | 排队挂单最多保留的交易日数 |
+
+- 成交模型随结果输出（`fill_model`），便于对比"换成交模型后结论变了多少"。
+- 停牌缺口内不产生任何成交；复牌跳空穿越止损时按**复牌开盘价**成交。
+- 期末强制平仓标记 `forced_liquidation=True`，属于记账口径，不受流动性上限约束。
+
+### 5.5.4 数据溯源
+
+每次分析都会把**实际用到的取数**记录下来（工具名、标的、数据日期、条数、
+是否空结果），写入报告正文的"数据来源"小节，同时以结构化形式存进报告的
+`meta.data_provenance`。这样报告里的数字可以回溯到"哪一次取数"，而不是
+只依赖模型自述的引用。
+
+证据门禁会额外检查：结构化决策给出了引用、但整轮**没有任何取数记录**时，
+标记"数据取数溯源"告警（引用很可能来自模型编造）。该告警不阻断结论，
+只要求人工复核。
+
+### 5.5.5 回测口径提示
+
+- 回测逐 bar 重建信号时用的是"评估窗口起点开始的递增前缀"，而线上扫描每次
+  用固定 500 自然日窗口。评估窗口最前面的若干根 bar 策略拿到的历史更短，
+  结构性策略（缠论/波浪）在这些 bar 上的判定与线上不同。结果里的
+  `warmup_note` / `warmup_affected_bars` 会写明影响范围。
+- 组合风险不再把"上市前"的持仓按 0 收益计入（那会系统性低估波动率与
+  Beta）；停牌按前值处理，上市前按可用权重重新归一，指标里新增
+  `min_coverage` / `avg_coverage`。
+
 ### 5.6 定时任务
 
 | 环境变量 | 说明 |
@@ -845,6 +916,8 @@ alphaagents data-quality 600519
 | GET | `/api/strategies` | 单票策略扫描 |
 | GET | `/api/strategies/watchlist` | 自选股策略扫描 |
 | GET | `/api/strategy-backtest` | 策略回测 |
+| POST | `/api/strategies/optimize` | 参数网格寻优（样本内选择 + 样本外留出确认） |
+| POST | `/api/strategies/walk-forward` | 滚动 Walk-forward 验证 |
 | GET | `/api/strategy-alerts` | 自选股触发预警 |
 | POST | `/api/strategy-alerts/notify` | 生成并推送预警 |
 
@@ -2140,6 +2213,37 @@ WebUI 点击“开始分析”后会并行请求该接口，把预览展示在�
   ]
 }
 ```
+
+### 11.22b POST `/api/strategies/optimize` 与 `/api/strategies/walk-forward`
+
+只对 6 个可调策略生效：`ma_golden_cross`、`macd_cross`、`volume_breakout`、
+`shrink_pullback`、`rsi_reversal`、`boll_rebound`。
+
+请求体（optimize）：
+
+```json
+{
+  "ticker": "600519",
+  "strategy": "ma_golden_cross",
+  "end_date": "2026-11-11",
+  "param_grid": {"fast": [5, 8], "slow": [10, 20]},
+  "days": 400,
+  "horizon": 10,
+  "max_candidates": 50
+}
+```
+
+请求体（walk-forward）额外支持 `train_bars`（默认 120）、`test_bars`（默认 40）、
+`step_bars`（默认等于 test_bars）。
+
+关键约定：
+
+- 寻优排序只使用**样本内**前瞻收益；样本外仅做一次留出确认，不参与选参；
+- 返回 `baseline`（默认参数）用于判断寻优是否真的优于线上默认；
+- 所有候选的 p 值做 Benjamini-Hochberg FDR 校正；
+- Walk-forward 返回每个窗口的 `selected_params`、`param_stability`、
+  `recommended_params`（各窗口出现最多的取值）与拼接后的测试段净值；
+- 样本不足时显式返回 `sample_insufficient` 与 `warnings`，不把单次观测当结论。
 
 ### 11.23 GET `/api/strategy-alerts`
 

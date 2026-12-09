@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
 
 from .base import (
@@ -14,10 +16,11 @@ from .base import (
     bollinger,
     build_swings,
     clamp,
-    ema,
+    column_series,
     find_fractals,
     last,
     ma,
+    macd_series,
     macd_values,
     pct,
     prev,
@@ -45,6 +48,20 @@ def _skip(key: str, name: str, category: str, message: str) -> StrategySignal:
     )
 
 
+def _apply_params(
+    params: dict[str, Any] | None,
+    defaults: dict[str, Any],
+) -> dict[str, Any]:
+    """把调用方参数合并到默认值上；未知参数直接报错，避免拼写错误静默失效。"""
+    merged = dict(defaults)
+    if params:
+        unknown = sorted(set(params) - set(defaults))
+        if unknown:
+            raise ValueError(f"未知策略参数: {', '.join(unknown)}")
+        merged.update(params)
+    return merged
+
+
 def _crossed_recent(fast: pd.Series, slow: pd.Series, days: int = 3) -> bool:
     if last(fast) <= last(slow):
         return False
@@ -60,7 +77,7 @@ def _crossed_recent(fast: pd.Series, slow: pd.Series, days: int = 3) -> bool:
 def bull_trend(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 30):
         return _skip("bull_trend", "多头趋势", "trend", "数据不足，暂无法判断多头趋势")
-    close = df["Close"].astype(float)
+    close = column_series(df, "Close")
     ma5, ma10, ma20 = ma(close, 5), ma(close, 10), ma(close, 20)
     c, m5, m10, m20 = last(close), last(ma5), last(ma10), last(ma20)
     aligned = m5 >= m10 >= m20
@@ -103,39 +120,55 @@ def bull_trend(df: pd.DataFrame) -> StrategySignal:
     )
 
 
-def ma_golden_cross(df: pd.DataFrame) -> StrategySignal:
-    if not _need(df, 35):
+def ma_golden_cross(
+    df: pd.DataFrame, params: dict[str, Any] | None = None
+) -> StrategySignal:
+    p = _apply_params(
+        params,
+        {
+            "fast": 5,
+            "slow": 10,
+            "long": 20,
+            "cross_days": 3,
+            "long_cross_days": 5,
+            "max_bias": 0.06,
+        },
+    )
+    fast, slow, long = int(p["fast"]), int(p["slow"]), int(p["long"])
+    if not 0 < fast < slow < long:
+        raise ValueError("ma_golden_cross 参数必须满足 0 < fast < slow < long")
+    if not _need(df, max(long + 15, 35)):
         return _skip("ma_golden_cross", "均线金叉", "trend", "数据不足，暂无法判断均线金叉")
-    close = df["Close"].astype(float)
-    ma5, ma10, ma20 = ma(close, 5), ma(close, 10), ma(close, 20)
-    cross_5_10 = _crossed_recent(ma5, ma10, 3)
-    cross_10_20 = _crossed_recent(ma10, ma20, 5)
+    close = column_series(df, "Close")
+    ma_fast, ma_slow, ma_long = ma(close, fast), ma(close, slow), ma(close, long)
+    cross_fast = _crossed_recent(ma_fast, ma_slow, int(p["cross_days"]))
+    cross_long = _crossed_recent(ma_slow, ma_long, int(p["long_cross_days"]))
     vr = volume_ratio(df, 5)
     macd_line, signal_line, hist = macd_values(close)
     macd_bull = macd_line > signal_line or hist > 0
-    b5 = bias(last(close), last(ma5))
-    triggered = (cross_5_10 or cross_10_20) and abs(b5) <= 0.06
+    b_fast = bias(last(close), last(ma_fast))
+    triggered = (cross_fast or cross_long) and abs(b_fast) <= float(p["max_bias"])
 
     score = 40
     reasons = []
-    if cross_5_10:
+    if cross_fast:
         score += 18
-        reasons.append("MA5 近 3 日上穿 MA10")
-    if cross_10_20:
+        reasons.append(f"MA{fast} 近 {int(p['cross_days'])} 日上穿 MA{slow}")
+    if cross_long:
         score += 12
-        reasons.append("MA10 近 5 日上穿 MA20（更可靠）")
+        reasons.append(f"MA{slow} 近 {int(p['long_cross_days'])} 日上穿 MA{long}（更可靠）")
     if vr >= 1.2:
         score += 12
         reasons.append(f"金叉伴随放量，量比 {vr:.2f}")
-    elif cross_5_10 or cross_10_20:
+    elif cross_fast or cross_long:
         reasons.append(f"量能未明显放大（量比 {vr:.2f}）")
     if macd_bull:
         score += 6
         reasons.append("MACD 处于多头状态")
-    if abs(b5) <= 0.03:
+    if abs(b_fast) <= 0.03:
         score += 6
         reasons.append("价格靠近均线，未明显追高")
-    if not (cross_5_10 or cross_10_20):
+    if not (cross_fast or cross_long):
         reasons.append("近几日未检测到有效金叉")
 
     return StrategySignal(
@@ -147,32 +180,43 @@ def ma_golden_cross(df: pd.DataFrame) -> StrategySignal:
         score=clamp(score if triggered else score - 15),
         summary="均线金叉 + 量能确认" if triggered else "未出现有效金叉或价格偏离过大",
         reasons=reasons,
-        metrics={"ma5": round(last(ma5), 2), "ma10": round(last(ma10), 2), "ma20": round(last(ma20), 2), "volume_ratio": round(vr, 2)},
+        metrics={"ma5": round(last(ma_fast), 2), "ma10": round(last(ma_slow), 2), "ma20": round(last(ma_long), 2), "volume_ratio": round(vr, 2)},
     )
 
 
 # ---------------------------------------------------------------------------
 # 量价类
 # ---------------------------------------------------------------------------
-def volume_breakout(df: pd.DataFrame) -> StrategySignal:
-    if not _need(df, 25):
+def volume_breakout(
+    df: pd.DataFrame, params: dict[str, Any] | None = None
+) -> StrategySignal:
+    p = _apply_params(params, {"lookback": 20, "volume_min": 1.5})
+    lookback = int(p["lookback"])
+    volume_min = float(p["volume_min"])
+    if lookback < 2:
+        raise ValueError("volume_breakout 参数 lookback 必须 >= 2")
+    if not _need(df, max(lookback + 5, 25)):
         return _skip("volume_breakout", "放量突破", "volume", "数据不足，暂无法判断放量突破")
-    close = df["Close"].astype(float)
-    high = df["High"].astype(float)
+    close = column_series(df, "Close")
+    high = column_series(df, "High")
     c = last(close)
-    recent_high = float(high.iloc[-21:-1].max()) if len(df) >= 21 else float(high.max())
+    recent_high = (
+        float(high.iloc[-(lookback + 1) : -1].max())
+        if len(df) >= lookback + 1
+        else float(high.max())
+    )
     breakout = c > recent_high
     vr = volume_ratio(df, 5)
-    triggered = breakout and vr >= 1.5
+    triggered = breakout and vr >= volume_min
     score = 40
     reasons = []
     if breakout:
         score += 20
-        reasons.append(f"收盘价突破近 20 日高点 {recent_high:.2f}")
+        reasons.append(f"收盘价突破近 {lookback} 日高点 {recent_high:.2f}")
     else:
-        reasons.append(f"尚未突破近 20 日高点 {recent_high:.2f}")
-    if vr >= 1.5:
-        score += 20 + min(15, (vr - 1.5) * 15)
+        reasons.append(f"尚未突破近 {lookback} 日高点 {recent_high:.2f}")
+    if vr >= volume_min:
+        score += 20 + min(15, (vr - volume_min) * 15)
         reasons.append(f"成交量放大，量比 {vr:.2f}")
     else:
         reasons.append(f"量能不足，量比 {vr:.2f}")
@@ -193,33 +237,52 @@ def volume_breakout(df: pd.DataFrame) -> StrategySignal:
     )
 
 
-def shrink_pullback(df: pd.DataFrame) -> StrategySignal:
-    if not _need(df, 40):
+def shrink_pullback(
+    df: pd.DataFrame, params: dict[str, Any] | None = None
+) -> StrategySignal:
+    p = _apply_params(
+        params,
+        {
+            "ma_short": 10,
+            "ma_long": 20,
+            "pullback_min": 0.03,
+            "pullback_max": 0.12,
+            "volume_max": 0.8,
+        },
+    )
+    ma_short_n, ma_long_n = int(p["ma_short"]), int(p["ma_long"])
+    pullback_min, pullback_max = float(p["pullback_min"]), float(p["pullback_max"])
+    volume_max = float(p["volume_max"])
+    if not 0 < ma_short_n < ma_long_n:
+        raise ValueError("shrink_pullback 参数必须满足 0 < ma_short < ma_long")
+    if not 0 <= pullback_min < pullback_max or volume_max <= 0:
+        raise ValueError("shrink_pullback 的回撤区间或缩量阈值非法")
+    if not _need(df, max(ma_long_n + 20, 40)):
         return _skip("shrink_pullback", "缩量回踩", "volume", "数据不足，暂无法判断缩量回踩")
-    close = df["Close"].astype(float)
-    high = df["High"].astype(float)
+    close = column_series(df, "Close")
+    high = column_series(df, "High")
     c = last(close)
-    ma10, ma20 = ma(close, 10), ma(close, 20)
-    uptrend = last(ma20) > prev(ma20, 5) and c >= last(ma20) * 0.98
-    near_ma10 = abs(bias(c, last(ma10))) <= 0.02
-    near_ma20 = abs(bias(c, last(ma20))) <= 0.02
+    ma_short, ma_long = ma(close, ma_short_n), ma(close, ma_long_n)
+    uptrend = last(ma_long) > prev(ma_long, 5) and c >= last(ma_long) * 0.98
+    near_short = abs(bias(c, last(ma_short))) <= 0.02
+    near_long = abs(bias(c, last(ma_long))) <= 0.02
     high20 = float(high.iloc[-21:].max())
     drawdown = high20 / c - 1 if c else 0.0
-    pullback = 0.03 <= drawdown <= 0.12
+    pullback = pullback_min <= drawdown <= pullback_max
     vr = volume_ratio(df, 5)
-    shrink = vr <= 0.8
-    triggered = uptrend and (near_ma10 or near_ma20) and pullback and shrink
+    shrink = vr <= volume_max
+    triggered = uptrend and (near_short or near_long) and pullback and shrink
 
     score = 40
     reasons = []
     if uptrend:
         score += 12
-        reasons.append("MA20 向上，趋势背景健康")
+        reasons.append(f"MA{ma_long_n} 向上，趋势背景健康")
     else:
         reasons.append("中期趋势未确认向上")
-    if near_ma10 or near_ma20:
+    if near_short or near_long:
         score += 15
-        reasons.append("价格回踩至 MA10/MA20 附近")
+        reasons.append(f"价格回踩至 MA{ma_short_n}/MA{ma_long_n} 附近")
     else:
         reasons.append("价格尚未回到关键均线附近")
     if pullback:
@@ -240,22 +303,22 @@ def shrink_pullback(df: pd.DataFrame) -> StrategySignal:
         score=clamp(score if triggered else score - 15),
         summary="回踩均线 + 缩量，潜在低吸点" if triggered else "回踩/缩量条件未同时满足",
         reasons=reasons,
-        metrics={"drawdown20": round(drawdown, 4), "volume_ratio": round(vr, 2), "ma10": round(last(ma10), 2), "ma20": round(last(ma20), 2)},
+        metrics={"drawdown20": round(drawdown, 4), "volume_ratio": round(vr, 2), "ma10": round(last(ma_short), 2), "ma20": round(last(ma_long), 2)},
     )
 
 
 def bottom_volume(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 65):
         return _skip("bottom_volume", "底部放量", "volume", "数据不足，暂无法判断底部放量")
-    close = df["Close"].astype(float)
-    low = df["Low"].astype(float)
+    close = column_series(df, "Close")
+    low = column_series(df, "Low")
     c = last(close)
     low60 = float(low.iloc[-60:].min())
     near_low = c <= low60 * 1.08
     vr = volume_ratio(df, 20)
     spike = vr >= 2.0
     bull_candle = last(close) > float(df["Open"].iloc[-1])
-    quiet_before = prev(df["Volume"].astype(float), 1) < float(df["Volume"].iloc[-21:-1].mean()) * 0.75
+    quiet_before = prev(column_series(df, "Volume"), 1) < float(df["Volume"].iloc[-21:-1].mean()) * 0.75
     triggered = near_low and spike and bull_candle
 
     score = 30
@@ -296,8 +359,8 @@ def bottom_volume(df: pd.DataFrame) -> StrategySignal:
 def dragon_head(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 65):
         return _skip("dragon_head", "龙头策略", "momentum", "数据不足，暂无法判断龙头强度")
-    close = df["Close"].astype(float)
-    high = df["High"].astype(float)
+    close = column_series(df, "Close")
+    high = column_series(df, "High")
     c = last(close)
     ma5, ma10, ma20 = ma(close, 5), ma(close, 10), ma(close, 20)
     aligned = last(ma5) >= last(ma10) >= last(ma20)
@@ -345,9 +408,9 @@ def dragon_head(df: pd.DataFrame) -> StrategySignal:
 def one_yang_three_yin(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 6):
         return _skip("one_yang_three_yin", "一阳夹三阴", "pattern", "数据不足，暂无法判断一阳夹三阴")
-    close = df["Close"].astype(float)
-    open_ = df["Open"].astype(float)
-    high = df["High"].astype(float)
+    close = column_series(df, "Close")
+    open_ = column_series(df, "Open")
+    high = column_series(df, "High")
     last_bull = last(close) > last(open_)
     prev_bears = all(
         float(close.iloc[-1 - i]) < float(open_.iloc[-1 - i])
@@ -395,12 +458,14 @@ def one_yang_three_yin(df: pd.DataFrame) -> StrategySignal:
 def box_oscillation(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 65):
         return _skip("box_oscillation", "箱体震荡", "pattern", "数据不足，暂无法判断箱体")
-    close = df["Close"].astype(float)
-    high = df["High"].astype(float)
-    low = df["Low"].astype(float)
+    close = column_series(df, "Close")
+    high = column_series(df, "High")
+    low = column_series(df, "Low")
     c = last(close)
-    box_high = float(high.iloc[-60:].max())
-    box_low = float(low.iloc[-60:].min())
+    # 箱体边界取**之前** 60 根 bar：把当日高低点算进去等于让"箱体"包含
+    # 当前价所在的位置，位置判断会自指（今天的最高价把箱子顶抬高）。
+    box_high = float(high.iloc[-61:-1].max())
+    box_low = float(low.iloc[-61:-1].min())
     range_pct = (box_high / box_low - 1) if box_low else 0.0
     position = (c - box_low) / (box_high - box_low) if box_high > box_low else 0.5
     bull_candle = last(close) > float(df["Open"].iloc[-1])
@@ -473,7 +538,7 @@ def chan_theory(df: pd.DataFrame) -> StrategySignal:
                 }
             )
     latest = pivots[-1] if pivots else None
-    c = last(df["Close"].astype(float))
+    c = last(column_series(df, "Close"))
     triggered = False
     direction = "neutral"
     score = 35
@@ -534,7 +599,7 @@ def wave_theory(df: pd.DataFrame) -> StrategySignal:
             valid = pts
             break
 
-    c = last(df["Close"].astype(float))
+    c = last(column_series(df, "Close"))
     triggered = False
     direction = "neutral"
     score = 30
@@ -577,10 +642,11 @@ def wave_theory(df: pd.DataFrame) -> StrategySignal:
 def emotion_cycle(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 65):
         return _skip("emotion_cycle", "情绪周期", "sentiment", "数据不足，暂无法判断情绪周期")
-    close = df["Close"].astype(float)
+    close = column_series(df, "Close")
     c = last(close)
-    high60 = float(df["High"].astype(float).iloc[-60:].max())
-    low60 = float(df["Low"].astype(float).iloc[-60:].min())
+    # 同箱体：区间取**之前** 60 根 bar，避免用当日极值定义"当前位置"。
+    high60 = float(column_series(df, "High").iloc[-61:-1].max())
+    low60 = float(column_series(df, "Low").iloc[-61:-1].min())
     position = (c - low60) / (high60 - low60) if high60 > low60 else 0.5
     r = rsi(close)
     b20 = bias(c, last(ma(close, 20)))
@@ -642,19 +708,27 @@ def emotion_cycle(df: pd.DataFrame) -> StrategySignal:
 # ---------------------------------------------------------------------------
 # 补充策略
 # ---------------------------------------------------------------------------
-def macd_cross(df: pd.DataFrame) -> StrategySignal:
-    if not _need(df, 40):
-        return _skip("macd_cross", "MACD 金叉", "trend", "数据不足，暂无法判断 MACD 金叉")
-    close = df["Close"].astype(float)
-    macd_series = ema(close, 12) - ema(close, 26)
-    signal_series = ema(macd_series, 9)
-    cross_up = last(macd_series) > last(signal_series) and (
-        prev(macd_series, 1) <= prev(signal_series, 1)
-        or prev(macd_series, 2) <= prev(signal_series, 2)
+def macd_cross(
+    df: pd.DataFrame, params: dict[str, Any] | None = None
+) -> StrategySignal:
+    p = _apply_params(
+        params, {"fast": 12, "slow": 26, "signal": 9, "confirm_days": 2}
     )
-    above_zero = last(macd_series) > 0
+    fast, slow, signal_n = int(p["fast"]), int(p["slow"]), int(p["signal"])
+    confirm_days = int(p["confirm_days"])
+    if not 0 < fast < slow or signal_n <= 0 or confirm_days < 1:
+        raise ValueError("macd_cross 参数必须满足 0 < fast < slow 且 signal/confirm_days > 0")
+    if not _need(df, max(slow + signal_n + 5, 40)):
+        return _skip("macd_cross", "MACD 金叉", "trend", "数据不足，暂无法判断 MACD 金叉")
+    close = column_series(df, "Close")
+    macd_line, signal_series = macd_series(close, fast, slow, signal_n)
+    cross_up = last(macd_line) > last(signal_series) and any(
+        prev(macd_line, offset) <= prev(signal_series, offset)
+        for offset in range(1, confirm_days + 1)
+    )
+    above_zero = last(macd_line) > 0
     triggered = cross_up
-    score = 45 + (15 if above_zero else 0) + (10 if last(macd_series) > last(signal_series) else 0)
+    score = 45 + (15 if above_zero else 0) + (10 if last(macd_line) > last(signal_series) else 0)
     reasons = [
         "MACD 线上穿信号线" if cross_up else "近几日未出现 MACD 金叉",
         "MACD 位于零轴上方" if above_zero else "MACD 位于零轴下方",
@@ -668,18 +742,27 @@ def macd_cross(df: pd.DataFrame) -> StrategySignal:
         score=clamp(score if triggered else 25),
         summary="MACD 金叉" if triggered else "未出现 MACD 金叉",
         reasons=reasons,
-        metrics={"macd": round(last(macd_series), 4), "signal": round(last(signal_series), 4)},
+        metrics={"macd": round(last(macd_line), 4), "signal": round(last(signal_series), 4)},
     )
 
 
-def rsi_reversal(df: pd.DataFrame) -> StrategySignal:
-    if not _need(df, 20):
+def rsi_reversal(
+    df: pd.DataFrame, params: dict[str, Any] | None = None
+) -> StrategySignal:
+    p = _apply_params(params, {"window": 14, "oversold": 35})
+    window = int(p["window"])
+    oversold = float(p["oversold"])
+    if window < 2 or not 0 < oversold < 100:
+        raise ValueError("rsi_reversal 参数必须满足 window >= 2 且 0 < oversold < 100")
+    # RSI 是无限记忆的平滑（Wilder），前 1~2 个窗口的数值还没稳定；
+    # 要求 3 倍窗口的数据才判断，避免暖机期的假超跌/假超买。
+    if not _need(df, max(window * 3, 20)):
         return _skip("rsi_reversal", "RSI 超跌反转", "reversal", "数据不足，暂无法判断 RSI 反转")
-    values = rsi_series(df["Close"].astype(float))
+    values = rsi_series(column_series(df, "Close"), window)
     r = last(values)
     prev_r = prev(values, 1)
-    triggered = r < 35 and r > prev_r
-    score = 40 + (20 if r < 30 else 10) + (10 if r > prev_r else 0)
+    triggered = r < oversold and r > prev_r
+    score = 40 + (20 if r < oversold - 5 else 10) + (10 if r > prev_r else 0)
     return StrategySignal(
         key="rsi_reversal",
         name="RSI 超跌反转",
@@ -693,12 +776,19 @@ def rsi_reversal(df: pd.DataFrame) -> StrategySignal:
     )
 
 
-def boll_rebound(df: pd.DataFrame) -> StrategySignal:
-    if not _need(df, 25):
+def boll_rebound(
+    df: pd.DataFrame, params: dict[str, Any] | None = None
+) -> StrategySignal:
+    p = _apply_params(params, {"window": 20, "num_std": 2.0})
+    window = int(p["window"])
+    num_std = float(p["num_std"])
+    if window < 2 or num_std <= 0:
+        raise ValueError("boll_rebound 参数必须满足 window >= 2 且 num_std > 0")
+    if not _need(df, max(window + 5, 25)):
         return _skip("boll_rebound", "布林下轨反弹", "reversal", "数据不足，暂无法判断布林反弹")
-    close = df["Close"].astype(float)
-    low = df["Low"].astype(float)
-    mid, upper, lower = bollinger(close)
+    close = column_series(df, "Close")
+    low = column_series(df, "Low")
+    mid, upper, lower = bollinger(close, window=window, num_std=num_std)
     touched = last(low) <= lower and last(close) > lower
     bull = last(close) > float(df["Open"].iloc[-1])
     triggered = touched and bull
@@ -719,9 +809,9 @@ def boll_rebound(df: pd.DataFrame) -> StrategySignal:
 def platform_breakout(df: pd.DataFrame) -> StrategySignal:
     if not _need(df, 25):
         return _skip("platform_breakout", "平台突破", "pattern", "数据不足，暂无法判断平台突破")
-    close = df["Close"].astype(float)
-    high = df["High"].astype(float)
-    low = df["Low"].astype(float)
+    close = column_series(df, "Close")
+    high = column_series(df, "High")
+    low = column_series(df, "Low")
     c = last(close)
     platform_high = float(high.iloc[-21:-1].max())
     platform_low = float(low.iloc[-21:-1].min())
@@ -778,6 +868,102 @@ STRATEGY_META = [
     {"key": "wave_theory", "name": "波浪理论（简化）", "category": "理论", "description": "5 浪上涨/调整结构"},
     {"key": "emotion_cycle", "name": "情绪周期", "category": "情绪", "description": "冰点/修复/升温/高潮/退潮"},
 ]
+
+# ---------------------------------------------------------------------------
+# 可调参数（供参数寻优 / Walk-forward 使用）
+# ---------------------------------------------------------------------------
+#: 每个可调策略的完整默认参数。寻优时只覆盖网格里显式给出的键，
+#: 其余键沿用这里的默认值，保证"默认参数 = 线上实时扫描使用的参数"。
+TUNABLE_DEFAULT_PARAMS: dict[str, dict[str, Any]] = {
+    "ma_golden_cross": {
+        "fast": 5,
+        "slow": 10,
+        "long": 20,
+        "cross_days": 3,
+        "long_cross_days": 5,
+        "max_bias": 0.06,
+    },
+    "macd_cross": {"fast": 12, "slow": 26, "signal": 9, "confirm_days": 2},
+    "volume_breakout": {"lookback": 20, "volume_min": 1.5},
+    "shrink_pullback": {
+        "ma_short": 10,
+        "ma_long": 20,
+        "pullback_min": 0.03,
+        "pullback_max": 0.12,
+        "volume_max": 0.8,
+    },
+    "rsi_reversal": {"window": 14, "oversold": 35},
+    "boll_rebound": {"window": 20, "num_std": 2.0},
+}
+
+#: 默认参数网格。刻意保持"小网格"，避免在 500 个自然日（约 340 根 bar）
+#: 上做大规模搜索——组合越多，样本内挑到噪声的概率越高。
+TUNABLE_PARAM_GRIDS: dict[str, dict[str, list[Any]]] = {
+    "ma_golden_cross": {
+        "fast": [5, 8],
+        "slow": [10, 20],
+        "long": [20, 60],
+        "cross_days": [2, 3],
+    },
+    "macd_cross": {
+        "fast": [8, 12],
+        "slow": [21, 26],
+        "signal": [9, 12],
+    },
+    "volume_breakout": {
+        "lookback": [10, 20, 40],
+        "volume_min": [1.2, 1.5, 2.0],
+    },
+    "shrink_pullback": {
+        "ma_short": [5, 10],
+        "ma_long": [20, 30],
+        "volume_max": [0.6, 0.8, 1.0],
+    },
+    "rsi_reversal": {
+        "window": [6, 14, 24],
+        "oversold": [25, 30, 35],
+    },
+    "boll_rebound": {
+        "window": [10, 20, 30],
+        "num_std": [1.5, 2.0, 2.5],
+    },
+}
+
+TUNABLE_STRATEGY_KEYS = tuple(TUNABLE_PARAM_GRIDS)
+
+
+def validate_strategy_params(key: str, params: dict[str, Any]) -> bool:
+    """校验一组参数是否满足策略的排序/区间约束（不抛异常，返回布尔）。"""
+    try:
+        if key == "ma_golden_cross":
+            return (
+                0 < int(params["fast"]) < int(params["slow"]) < int(params["long"])
+                and int(params["cross_days"]) >= 1
+                and int(params["long_cross_days"]) >= 1
+                and float(params["max_bias"]) > 0
+            )
+        if key == "macd_cross":
+            return (
+                0 < int(params["fast"]) < int(params["slow"])
+                and int(params["signal"]) > 0
+                and int(params["confirm_days"]) > 0
+            )
+        if key == "shrink_pullback":
+            return (
+                0 < int(params["ma_short"]) < int(params["ma_long"])
+                and 0 <= float(params["pullback_min"]) < float(params["pullback_max"])
+                and float(params["volume_max"]) > 0
+            )
+        if key == "volume_breakout":
+            return int(params["lookback"]) >= 2 and float(params["volume_min"]) > 0
+        if key == "rsi_reversal":
+            return int(params["window"]) >= 2 and 0 < float(params["oversold"]) < 100
+        if key == "boll_rebound":
+            return int(params["window"]) >= 2 and float(params["num_std"]) > 0
+    except (KeyError, TypeError, ValueError):
+        return False
+    return False
+
 
 # 默认只启用一组核心策略，避免每次分析都跑全部 15 个
 DEFAULT_STRATEGY_KEYS = [
