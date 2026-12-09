@@ -2428,6 +2428,9 @@ async def api_kline(
             "range": key,
             "bars": len(items),
             "items": items,
+            # 最后一根是否为"收盘快照补的临时 bar"（日线源滞后时）
+            "realtime_bar": bool(frame.attrs.get("realtime_bar")),
+            "warnings": list(frame.attrs.get("warnings") or []),
         }
     except ApiError:
         raise

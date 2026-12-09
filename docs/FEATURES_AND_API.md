@@ -379,9 +379,43 @@ PORT=8080 docker compose up --build
 
 数据持久化目录：
 
-- `./data`
-- `./eval_results`
-- `./logs`
+- `./data`：SQLite 报告库/行情库
+- `./eval_results`：每次分析的完整状态 JSON（调试用，按数量自动保留最近 50 份）
+- `./logs`：应用日志（单文件 10MB、保留 5 份，自动轮转）
+
+#### 磁盘写满（`Errno 28: No space left on device`）
+
+典型现象：启动日志里出现 `--- Logging error ---` 与
+`OSError: [Errno 28] No space left on device`。这**不是业务代码异常**，而是
+宿主机/挂载卷已写满；继续运行会导致 SQLite 写入失败。
+
+排查顺序：
+
+```bash
+df -h                                   # 宿主机磁盘
+docker system df                        # 镜像/容器/构建缓存占用
+du -sh ./data ./logs ./eval_results     # 运行期数据占用
+docker logs --tail 50 alphaagents-cn
+```
+
+常见清理：
+
+```bash
+docker system prune -af                 # 清理未使用镜像/构建缓存（会删停止的容器）
+rm -f ./logs/webui.log.*                # 旧日志（应用会重新生成）
+# eval_results 已自动只保留最近 50 份；如需更激进：
+TA_EVAL_RESULTS_KEEP=10
+```
+
+防护措施（已内置）：
+
+- 应用日志使用 `RotatingFileHandler`（`WEBUI_LOG_MAX_MB` / `WEBUI_LOG_BACKUPS`）；
+- 启动前检查剩余空间，低于 `WEBUI_MIN_FREE_MB`（默认 200MB）时打印告警；
+- `eval_results` 下每只股票只保留最近 `TA_EVAL_RESULTS_KEEP`（默认 50）份；
+- Docker 容器 stdout 已配置 `json-file` 轮转（10MB × 3 / 生产 20MB × 5）。
+
+> 注意：轮转只对**新写入**生效。若 `logs/webui.log` 已经是数 GB，请先手动
+> 删除一次，否则旧文件会作为 `.1` 备份继续占空间。
 
 ---
 
@@ -529,7 +563,28 @@ pytest tests/ -m regression -v
 标记"数据取数溯源"告警（引用很可能来自模型编造）。该告警不阻断结论，
 只要求人工复核。
 
-### 5.5.5 回测口径提示
+### 5.5.5 收盘后日线滞后（实时快照补 bar）
+
+东方财富日线接口在收盘后可能滞后数小时，而实时快照在收盘时已是最终价。
+此前页面/分析会一直停在**上一交易日**（例如 12-09 显示 12-08 的收盘价）。
+
+现在**页面/策略/LLM 工具三个出口共用同一套逻辑**
+（`dataflows/realtime_bar.py`：`load_prices` 与 AkShare 历史行情出口），
+在以下条件同时满足时用收盘快照补一根**临时**当日 bar：
+
+- 请求结束日 = 今天，且今天是交易日；
+- 当前处于收盘状态（盘中不补，避免把未完成的分时当成日线）；
+- 本地最后一根日线早于今天；
+- 实时快照有有效价格且当日成交量 > 0。
+
+临时 bar 只在内存中生效，**不写入本地行情库**；结果会带
+`realtime_bar=true` 与"数据来源"告警，前端标注"实时快照"。日线源更新后，
+下一次同步会自然覆盖它。
+
+开关：`TA_REALTIME_BAR_OVERLAY=0` 可关闭（关闭后仍会在快照不可用时明确
+标注"数据截至某日"，避免误读）。
+
+### 5.5.6 回测口径提示
 
 - 回测逐 bar 重建信号时用的是"评估窗口起点开始的递增前缀"，而线上扫描每次
   用固定 500 自然日窗口。评估窗口最前面的若干根 bar 策略拿到的历史更短，

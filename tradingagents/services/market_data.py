@@ -229,6 +229,25 @@ def _sync_range_with_drift_guard(
     return False
 
 
+def _append_realtime_bar(
+    frame: pd.DataFrame,
+    ticker: str,
+    end: str,
+) -> pd.DataFrame:
+    """当日日线尚未更新时，用收盘快照补一根**临时** bar（不写库）。
+
+    具体判定与除权保护在 ``dataflows/realtime_bar.py``（LLM 工具出口共用同一
+    套逻辑）。这里只负责把结果合并进本地行情 frame。
+    """
+    try:
+        from tradingagents.dataflows.realtime_bar import append_realtime_bar
+
+        return append_realtime_bar(frame, ticker, end)
+    except Exception as exc:  # 快照失败不能影响主流程
+        logger.debug("实时快照补当日 bar 失败：%s", exc)
+        return frame
+
+
 def load_prices(
     ticker: str,
     start_date: str,
@@ -258,7 +277,9 @@ def load_prices(
 
     enabled = market_cache_enabled() if use_cache is None else bool(use_cache)
     if not enabled:
-        return normalize_price_frame(fetch(code, start, end))
+        return _append_realtime_bar(
+            normalize_price_frame(fetch(code, start, end)), code, end
+        )
 
     warnings: list[str] = []
     ranges = missing_ranges(code, start, end, adjust=adjust)
@@ -344,7 +365,8 @@ def load_prices(
                 )
     if warnings:
         frame.attrs["warnings"] = warnings
-    return frame
+    # 收盘后日线源滞后：用实时快照补当日临时 bar（不写库、仅内存）。
+    return _append_realtime_bar(frame, code, end)
 
 
 def sync_symbol(

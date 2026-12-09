@@ -3567,11 +3567,17 @@ async function loadKline() {
     const items = data.items;
     state.lastKlineItems = items;
     updateHeroStats(items);
+    // 日线源滞后时，最后一根是收盘快照补的临时 bar：明确标注，避免被误读为
+    // "当日日线已更新"。
+    if (data.realtime_bar) {
+      $('heroDate').textContent = `${$('heroDate').textContent}（实时快照）`;
+    }
     const last = items[items.length - 1];
     const prev = items[items.length - 2] || last;
     const change = prev.close ? (last.close / prev.close - 1) * 100 : 0;
     $('klineTitle').textContent = `${data.ticker || ticker} · K 线`;
-    $('klineSub').innerHTML = `${escapeHtml(last.date)} · 收盘 <b>${last.close.toFixed(2)}</b> · <span style="color:${change >= 0 ? '#fca5a5' : '#86efac'}">${change >= 0 ? '+' : ''}${change.toFixed(2)}%</span> · 共 ${items.length} 根`;
+    const realtimeNote = data.realtime_bar ? ' · <span class="muted">含收盘快照</span>' : '';
+    $('klineSub').innerHTML = `${escapeHtml(last.date)} · 收盘 <b>${last.close.toFixed(2)}</b> · <span style="color:${change >= 0 ? '#fca5a5' : '#86efac'}">${change >= 0 ? '+' : ''}${change.toFixed(2)}%</span> · 共 ${items.length} 根${realtimeNote}`;
     if (hasEcharts) {
       renderEchartsKline(items);
       state.klineChartInstance.hideLoading();

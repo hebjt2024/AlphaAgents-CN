@@ -287,6 +287,33 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # 类：TradingAgentsGraph
 # =============================================================================
+def prune_full_state_logs(directory: Path, keep: int) -> int:
+    """只保留最近 ``keep`` 份完整状态日志，返回删除数量。
+
+    WHY：``full_states_log_{date}.json`` 是排查用的调试产物（含全部报告正文），
+    长期运行或定时任务下会无限累积，最终写满磁盘。清理失败（磁盘满/权限）
+    必须被忽略，不能影响分析本身。
+    """
+    if keep <= 0:
+        return 0
+    removed = 0
+    try:
+        stale = sorted(
+            directory.glob("full_states_log_*.json"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )[keep:]
+        for item in stale:
+            try:
+                item.unlink()
+                removed += 1
+            except OSError:
+                pass
+    except OSError:
+        return removed
+    return removed
+
+
 class TradingAgentsGraph:
     """
     交易代理图的主编排类。
@@ -1255,12 +1282,19 @@ flowchart TD
         # indent=4 使 JSON 格式化输出（每层缩进 4 个空格），便于人类阅读
         # encoding="utf-8" 确保中文字符正确保存（不指定可能用系统默认编码导致乱码）
         # f"..." 是 f-string，{self.ticker} 和 {trade_date} 会被替换为变量值
-        with open(
-            f"eval_results/{self.ticker}/TradingAgentsStrategy_logs/full_states_log_{trade_date}.json",
-            "w",
-            encoding="utf-8",
-        ) as f:
+        log_path = directory / f"full_states_log_{trade_date}.json"
+        with open(log_path, "w", encoding="utf-8") as f:
             json.dump(self.log_states_dict, f, indent=4, default=str)
+
+        # 保留最近 N 份完整状态日志。这些 JSON 是排查用的调试产物，每份包含
+        # 全部报告正文；不清理会在长期运行/定时任务下无限增长，最终写满磁盘
+        # （典型报错：OSError: [Errno 28] No space left on device）。
+        try:
+            keep = int(os.getenv("TA_EVAL_RESULTS_KEEP", "50") or 50)
+        except ValueError:
+            keep = 50
+        # 清理失败（磁盘满/权限）不能影响分析结果。
+        prune_full_state_logs(directory, keep)
 
     # -------------------------------------------------------------------------
     # 记忆管理：加载 / 写入 / 落库

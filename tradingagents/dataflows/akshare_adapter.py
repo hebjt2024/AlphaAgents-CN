@@ -175,6 +175,35 @@ _VOLUME_MISSING_SOURCE_NOTE = (
 )
 
 
+_REALTIME_BAR_NOTE = (
+    "# 数据说明: 当日日线源尚未更新，已用收盘快照补一根临时 bar（仅本次使用）。\n"
+)
+
+
+def _apply_realtime_overlay(
+    df: "pd.DataFrame", code: str, end_ak: str
+) -> "pd.DataFrame":
+    """收盘后日线源滞后时，补一根当日临时 bar（供 LLM 工具使用）。
+
+    与页面/策略共用 ``dataflows/realtime_bar.py`` 的同一套判定（含盘中不补、
+    停牌不补、除权保护）。临时 bar 不写本地库；补成功或判定为"数据滞后"
+    时把说明挂到 source notes，最终会出现在工具输出头部。
+    """
+    try:
+        from .realtime_bar import append_realtime_bar
+
+        before = len(df)
+        merged = append_realtime_bar(df, code, to_iso_date(end_ak))
+        if len(merged) > before:
+            return _attach_source_notes(merged, _REALTIME_BAR_NOTE)
+        warnings = merged.attrs.get("warnings") or []
+        if warnings:
+            return _attach_source_notes(merged, f"# 注意: {warnings[-1]}\n")
+        return merged
+    except Exception:
+        return df
+
+
 def _attach_source_notes(df: "pd.DataFrame", *notes: str) -> "pd.DataFrame":
     """把数据源口径提示挂到 DataFrame 上，供上层写入输出头部。
 
@@ -968,7 +997,7 @@ def get_stock_hist_with_fallback(
         }
         normalized = _finalize_hist(_normalize_columns(df, em_map))
         if not normalized.empty:
-            return normalized
+            return _apply_realtime_overlay(normalized, code, end_ak)
 
     # 北交所：新浪 / 腾讯历史接口目前不提供北交所数据，
     # 直接返回空，避免两次无谓的网络请求与等待。
@@ -1015,7 +1044,11 @@ def get_stock_hist_with_fallback(
                 normalized["成交量"] = (
                     pd.to_numeric(normalized["成交量"], errors="coerce") / 100.0
                 )
-            return _attach_source_notes(normalized, _SINA_VOLUME_UNIT_NOTE)
+            return _apply_realtime_overlay(
+                _attach_source_notes(normalized, _SINA_VOLUME_UNIT_NOTE),
+                code,
+                end_ak,
+            )
 
     # ------------------------------------------------------------------
     # 第 3 级：腾讯财经（备选源 2）
@@ -1064,7 +1097,9 @@ def get_stock_hist_with_fallback(
             if "成交量" not in normalized.columns:
                 notes.append(_VOLUME_MISSING_SOURCE_NOTE)
             # 标记数据口径：腾讯源为不复权，且成交额/成交量分列
-            return _attach_source_notes(normalized, *notes)
+            return _apply_realtime_overlay(
+                _attach_source_notes(normalized, *notes), code, end_ak
+            )
 
     # 三个数据源全部失败，返回空 DataFrame，由调用方处理
     return pd.DataFrame()
