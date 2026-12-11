@@ -2830,6 +2830,8 @@ def backtest(
     for label, value in rows:
         table.add_row(label, value)
     console.print(table)
+    for warning in (result.get("pit") or {}).get("warnings") or []:
+        console.print(f"[yellow]样本口径: {warning}[/yellow]")
     console.print(
         "[dim]已计入佣金与卖出印花税；结果为历史回测，不构成投资建议。[/dim]"
     )
@@ -3070,6 +3072,84 @@ def data_quality(
     table.add_column("问题", style="red")
     for item in issues:
         table.add_row(str(item.get("level")), str(item.get("message")))
+    console.print(table)
+
+
+@app.command("instruments")
+def instruments(
+    ticker: str | None = typer.Option(None, "--ticker", help="查看/刷新单只股票"),
+    date: str | None = typer.Option(None, "--date", help="检查该日期的 PIT 状态"),
+    refresh: bool = typer.Option(False, "--refresh", help="刷新沪深退市名单/单只上市信息"),
+):
+    """查看标的上市/退市元数据与 PIT 状态（回测口径）。"""
+    from tradingagents.services.instrument_meta import (
+        get_instrument_meta,
+        instrument_status,
+        pit_universe,
+        refresh_delisted_catalog,
+        refresh_instrument_meta,
+        refresh_listing_catalog,
+    )
+
+    if refresh:
+        listing = refresh_listing_catalog(force=True)
+        console.print(
+            f"上市名单刷新：{listing.get('count', 0)} 条"
+            + ("（跳过）" if listing.get("skipped") else "")
+        )
+        for warning in listing.get("warnings") or []:
+            console.print(f"[yellow]{warning}[/yellow]")
+        result = refresh_delisted_catalog(force=True)
+        console.print(
+            f"退市名单刷新：{result.get('count', 0)} 条"
+            + ("（跳过）" if result.get("skipped") else "")
+        )
+        for warning in result.get("warnings") or []:
+            console.print(f"[yellow]{warning}[/yellow]")
+        if ticker:
+            meta = refresh_instrument_meta(ticker, force=True)
+            console.print(f"{ticker} 元数据：{meta.get('name') or '--'} · 上市 {meta.get('list_date') or '--'}")
+
+    if ticker:
+        if date:
+            status = instrument_status(ticker, date)
+            console.print(
+                f"[bold]{ticker}[/bold] {date}："
+                f"{'可交易' if status.get('listed') else '不可交易'} · "
+                f"上市 {status.get('list_date') or '--'} · 退市 {status.get('delist_date') or '--'}"
+            )
+            for warning in status.get("warnings") or []:
+                console.print(f"[yellow]{warning}[/yellow]")
+        else:
+            meta = get_instrument_meta(ticker)
+            if not meta:
+                console.print("[yellow]暂无元数据，可加 --refresh 拉取[/yellow]")
+                return
+            console.print(
+                f"[bold]{meta.get('ticker')}[/bold] {meta.get('name') or '--'} · "
+                f"上市 {meta.get('list_date') or '--'} · 退市 {meta.get('delist_date') or '--'} · "
+                f"来源 {meta.get('source') or '--'}"
+            )
+        return
+
+    universe = pit_universe(date)
+    console.print(
+        f"{universe.get('date')}：可交易 {universe.get('count', 0)} / 共 {universe.get('total', 0)} 只"
+    )
+    table = Table(title="PIT 标的检查", box=box.ROUNDED)
+    table.add_column("代码")
+    table.add_column("名称")
+    table.add_column("上市")
+    table.add_column("退市")
+    table.add_column("状态")
+    for item in (universe.get("items") or [])[:30]:
+        table.add_row(
+            str(item.get("ticker") or ""),
+            str(item.get("name") or ""),
+            str(item.get("list_date") or "--"),
+            str(item.get("delist_date") or "--"),
+            "可交易" if item.get("listed") else "不可交易",
+        )
     console.print(table)
 
 

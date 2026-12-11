@@ -55,12 +55,14 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 
 WORKDIR /build
 
-# 先只拷依赖描述与服务端源码，利用 Docker 层缓存：
-# 只要 pyproject.toml 没变，源码改动不会触发重新安装依赖。
+# 先只拷依赖描述与 Python 服务端源码，利用 Docker 层缓存：
+# 依赖层只受 pyproject/依赖描述 + tradingagents/cli 源码影响。
+# webui 用一个空包占位，真正的 webui 由 runtime 阶段拷贝：
+# 这样只改前端时，下面的 pip install 层仍然命中缓存。
 COPY pyproject.toml requirements.txt README.md NOTICE LICENSE ./
 COPY tradingagents ./tradingagents
 COPY cli ./cli
-COPY webui ./webui
+RUN mkdir -p webui/frontend/vendor && touch webui/__init__.py
 
 # 用 BuildKit 缓存挂载：pip 下载缓存不写入镜像层，重复构建更快。
 # PIP_INDEX_URL 直接用 --index-url 传入，不落任何 pip 配置文件。

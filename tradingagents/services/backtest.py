@@ -115,6 +115,19 @@ def run_backtest(
 
     frame = _load_prices(ticker, start_date, end_date)
     close = frame["Close"].astype(float)
+    from tradingagents.services.instrument_meta import (
+        audit_backtest_sample,
+        pit_network_enabled,
+    )
+
+    pit = audit_backtest_sample(
+        ticker,
+        start_date,
+        end_date,
+        frame=frame,
+        stock_name=stock_name,
+        allow_network=pit_network_enabled(),
+    )
 
     if strategy == "buy_hold":
         signals = [1] * len(frame)
@@ -232,7 +245,9 @@ def run_backtest(
         "cost_model": cost_model.to_dict(),
         "execution_rules": rules.to_dict(),
         "fill_model": result.fill_model,
-        "warnings": list(frame.attrs.get("warnings") or []),
+        "pit": pit,
+        "warnings": list(frame.attrs.get("warnings") or [])
+        + list(pit.get("warnings") or []),
     }
 
 

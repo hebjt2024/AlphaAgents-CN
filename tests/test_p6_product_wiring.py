@@ -310,21 +310,18 @@ class FrontendWiringTests(unittest.TestCase):
     """新增页面必须真的挂在导航和 switchView 上，而不是只写了 HTML。"""
 
     def test_portfolio_and_evaluation_views_are_wired(self):
-        html = (
-            Path(__file__).resolve().parents[1]
-            / "webui"
-            / "frontend"
-            / "index.html"
-        ).read_text(encoding="utf-8")
+        frontend = Path(__file__).resolve().parents[1] / "webui" / "frontend"
+        html = (frontend / "index.html").read_text(encoding="utf-8")
+        app = (frontend / "js" / "app.js").read_text(encoding="utf-8")
         for view in ("portfolio", "evaluation"):
             self.assertIn(f'data-view="{view}"', html)
             self.assertIn(f'id="view-{view}"', html)
-            self.assertIn(f"if (view === '{view}')", html)
-        self.assertIn("async function loadPortfolio()", html)
-        self.assertIn("async function loadEvaluation()", html)
-        self.assertIn("async function loadNorthbound()", html)
-        self.assertIn("async function loadEarnings()", html)
-        self.assertIn("async function loadRuns()", html)
+            self.assertIn(f"if (view === '{view}')", app)
+        self.assertIn("async function loadPortfolio()", app)
+        self.assertIn("async function loadEvaluation()", app)
+        self.assertIn("async function loadNorthbound()", app)
+        self.assertIn("async function loadEarnings()", app)
+        self.assertIn("async function loadRuns()", app)
 
 
 if __name__ == "__main__":

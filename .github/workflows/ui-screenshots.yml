@@ -1,0 +1,84 @@
+name: UI Screenshots
+
+on:
+  push:
+    paths:
+      - "webui/frontend/**"
+      - "webui/backend/**"
+      - "tests/ui/**"
+      - "playwright.config.js"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/ui-screenshots.yml"
+  pull_request:
+    paths:
+      - "webui/frontend/**"
+      - "webui/backend/**"
+      - "tests/ui/**"
+      - "playwright.config.js"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/ui-screenshots.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-smoke:
+    name: WebUI 冒烟与截图
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: 安装 Playwright
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: 安装 Python 依赖
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: 安装后端
+        run: uv sync --frozen --extra dev
+
+      - name: 启动 WebUI
+        run: |
+          mkdir -p data logs
+          export TA_DB_PATH="$RUNNER_TEMP/ui-smoke.db"
+          nohup uv run python webui/run_webui.py --host 127.0.0.1 --port 8011 \
+            > "$RUNNER_TEMP/webui-ui.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/webui-ui.pid"
+          curl -s --retry 40 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:8011/healthz
+
+      - name: 运行 UI 冒烟与截图
+        run: npx playwright test
+        env:
+          WEBUI_URL: http://127.0.0.1:8011
+
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: test-results/screens
+          if-no-files-found: warn
+
+      - name: 失败时输出后端日志
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/webui-ui.log" ]; then
+            tail -200 "$RUNNER_TEMP/webui-ui.log"
+          fi

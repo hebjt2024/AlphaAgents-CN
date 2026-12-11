@@ -20,12 +20,21 @@ from pathlib import Path
 
 FRONTEND = Path(__file__).resolve().parents[1] / "webui" / "frontend"
 INDEX = FRONTEND / "index.html"
+APP_JS = FRONTEND / "js" / "app.js"
+APP_CSS = FRONTEND / "css" / "app.css"
 CORE = FRONTEND / "js" / "core.js"
 VENDOR = FRONTEND / "vendor"
 
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def _js_bundle() -> str:
+    return "\n".join(
+        _read(FRONTEND / "js" / name)
+        for name in ("app.js", "commands.js", "tables.js", "compare.js")
+    )
 
 
 class FrontendStructureTests(unittest.TestCase):
@@ -36,21 +45,74 @@ class FrontendStructureTests(unittest.TestCase):
 
     def test_utility_functions_are_not_duplicated(self):
         """核心工具只能有一份实现，避免两套逻辑漂移。"""
-        html = _read(INDEX)
+        app_js = _read(APP_JS)
         for name in ("function escapeHtml", "function renderMarkdown", "function showToast"):
             self.assertNotIn(
-                name, html, f"{name} 仍内联在 index.html 中，与 core.js 重复"
+                name, app_js, f"{name} 仍内联在 app.js 中，与 core.js 重复"
             )
         core = _read(CORE)
         for name in ("function escapeHtml", "function renderMarkdown", "function showToast"):
             self.assertIn(name, core)
 
     def test_all_fetch_calls_use_api_fetch(self):
-        html = _read(INDEX)
-        self.assertNotRegex(html, r"\bawait fetch\(")
-        self.assertNotIn("resp.json()", html)
+        js = _js_bundle()
+        self.assertNotRegex(js, r"\bawait fetch\(")
+        self.assertNotIn("resp.json()", js)
         # 所有 API 请求都应经过统一客户端
-        self.assertGreater(html.count("apiFetch("), 20)
+        self.assertGreater(js.count("apiFetch("), 20)
+
+
+class FrontendModuleTests(unittest.TestCase):
+    """P2：命令面板与表格增强已从 index.html 拆成独立模块。"""
+
+    MODULES = ("app.js", "commands.js", "tables.js", "compare.js")
+
+    def test_modules_exist_and_are_loaded(self):
+        html = _read(INDEX)
+        for name in self.MODULES:
+            path = FRONTEND / "js" / name
+            self.assertTrue(path.exists(), f"{name} 缺失")
+            self.assertIn(f'/static/js/{name}', html, f"{name} 未在 index.html 中加载")
+
+    def test_compare_view_is_wired(self):
+        html = _read(INDEX)
+        app_js = _read(APP_JS)
+        self.assertIn('id="view-compare"', html)
+        self.assertIn('id="compareTickers"', html)
+        self.assertIn("switchView('compare')", html)
+        self.assertIn("loadCompareView()", app_js)
+
+    def test_watchlist_extras_are_wired(self):
+        app_js = _read(APP_JS)
+        self.assertIn("loadWatchlistExtras", app_js)
+        self.assertIn("/api/realtime/quote", app_js)
+        self.assertIn("renderWatchSpark", app_js)
+
+    def test_report_share_and_print_are_wired(self):
+        app_js = _read(APP_JS)
+        self.assertIn("shareReport(", app_js)
+        self.assertIn("#report=", app_js)
+        self.assertIn("window.print()", app_js)
+        self.assertIn("handleReportDeepLink", app_js)
+
+    def test_main_css_is_external(self):
+        html = _read(INDEX)
+        self.assertTrue(APP_CSS.exists(), "css/app.css 缺失")
+        self.assertIn('/static/css/app.css', html)
+        self.assertNotIn("<style>", html, "主样式应已拆分到 app.css")
+
+    def test_modules_parse(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("环境中没有 node，跳过 JS 语法校验")
+        for name in self.MODULES:
+            result = subprocess.run(
+                [node, "--check", str(FRONTEND / "js" / name)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 0, f"{name} 语法错误：\n{result.stderr}")
 
 
 class XssHardeningTests(unittest.TestCase):
@@ -114,8 +176,8 @@ class AccessibilityTests(unittest.TestCase):
         注意必须按主题配对：深色的 ``--text-3`` 拿去和浅色的 ``--panel``
         比是没有意义的（会得到一个虚假的低对比度结论）。
         """
-        html = _read(INDEX)
-        themes = re.findall(r"(:root|body\.light)\s*\{([^}]*)\}", html)
+        css = _read(APP_CSS)
+        themes = re.findall(r"(:root|body\.light)\s*\{([^}]*)\}", css)
         self.assertTrue(themes, "未找到主题样式块")
 
         def luminance(hex_color: str) -> float:
@@ -162,8 +224,7 @@ class ApiKeySupportTests(unittest.TestCase):
         self.assertIn("localStorage", core)
 
     def test_websocket_carries_api_key_as_query(self):
-        html = _read(INDEX)
-        self.assertIn("api_key=", html)
+        self.assertIn("api_key=", _read(APP_JS))
 
     def test_settings_has_api_key_input(self):
         html = _read(INDEX)
@@ -173,25 +234,18 @@ class ApiKeySupportTests(unittest.TestCase):
 class JavaScriptSyntaxTests(unittest.TestCase):
     """有 node 时做真实语法校验，没有则跳过。"""
 
-    def test_inline_script_parses(self):
+    def test_app_module_parses(self):
         node = shutil.which("node")
         if not node:
             self.skipTest("环境中没有 node，跳过 JS 语法校验")
-        html = _read(INDEX)
-        blocks = re.findall(
-            r"<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>", html
-        )
-        self.assertTrue(blocks)
-        code = "\n".join(blocks)
         result = subprocess.run(
-            [node, "--check", "-"],
-            input=code,
+            [node, "--check", str(APP_JS)],
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
         self.assertEqual(
-            result.returncode, 0, f"内联脚本语法错误：\n{result.stderr}"
+            result.returncode, 0, f"app.js 语法错误：\n{result.stderr}"
         )
 
     def test_core_module_parses(self):

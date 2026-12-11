@@ -325,14 +325,11 @@ class MacroFrontendTests(unittest.TestCase):
     def test_macro_card_is_wired(self):
         from pathlib import Path
 
-        html = (
-            Path(__file__).resolve().parents[1]
-            / "webui"
-            / "frontend"
-            / "index.html"
-        ).read_text(encoding="utf-8")
+        frontend = Path(__file__).resolve().parents[1] / "webui" / "frontend"
+        html = (frontend / "index.html").read_text(encoding="utf-8")
+        app = (frontend / "js" / "app.js").read_text(encoding="utf-8")
         self.assertIn('id="macroCard"', html)
-        self.assertIn("async function loadMacro()", html)
+        self.assertIn("async function loadMacro()", app)
 
 
 if __name__ == "__main__":

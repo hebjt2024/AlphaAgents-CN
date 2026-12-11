@@ -232,3 +232,8 @@ eval_results/
 
 # 交易日历运行时缓存（可重新生成）
 data/trade_calendar.json
+
+# UI 测试（Playwright）
+node_modules/
+test-results/
+playwright-report/

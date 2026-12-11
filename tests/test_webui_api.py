@@ -797,5 +797,43 @@ class MarketApiTests(unittest.TestCase):
         self.assertEqual(data["result"]["ticker"], "600519")
 
 
+class PitApiTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+
+    def test_universe_endpoint_returns_ticker_status(self):
+        resp = self.client.get(
+            "/api/data/universe",
+            params={"date": "2024-01-02", "tickers": "600519"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["items"][0]["ticker"], "600519")
+        self.assertIn("listed", data["items"][0])
+        self.assertIn("warnings", data["items"][0])
+
+
+class FrontendCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+
+    def test_index_html_requires_revalidation(self):
+        """入口 HTML 内联全部前端逻辑，必须每次向服务端确认。"""
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        cache = resp.headers.get("cache-control", "")
+        self.assertIn("no-cache", cache)
+        self.assertIn("must-revalidate", cache)
+
+    def test_index_html_returns_304_on_matching_etag(self):
+        first = self.client.get("/")
+        etag = first.headers.get("etag", "")
+        self.assertTrue(etag)
+        again = self.client.get("/", headers={"If-None-Match": etag})
+        self.assertEqual(again.status_code, 304)
+        self.assertEqual(again.headers.get("etag"), etag)
+
+
 if __name__ == "__main__":
     unittest.main()

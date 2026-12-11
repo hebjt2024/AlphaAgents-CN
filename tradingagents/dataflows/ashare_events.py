@@ -16,6 +16,7 @@ WHY 独立成模块：
 
 import logging
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta
 
@@ -53,6 +54,10 @@ logger = logging.getLogger(__name__)
 # 会话内只拉一次，既降低延迟也避免触发东方财富限流。
 _VALUATION_CACHE = {}
 _VALUATION_TTL = 3600.0
+# WHY：ak.stock_zh_valuation_baidu 底层会初始化 py_mini_racer / V8；多个
+# 线程同时首次调用会触发 native 崩溃（IsConfigurablePoolInitialized）。
+# WebUI 的多标的对比、并发工具调用都可能同时触达估值接口，必须串行化。
+_VALUATION_FETCH_LOCK = threading.Lock()
 
 _MARKET_CACHE = {}
 _MARKET_TTL = 1800.0
@@ -433,13 +438,14 @@ def get_valuation_percentile(ticker, curr_date=None, years=5) -> dict:
         ("pb", "市净率", "PB"),
     ):
         try:
-            df = retry_with_backoff(
-                lambda ind=indicator, p=period: ak.stock_zh_valuation_baidu(
-                    symbol=code, indicator=ind, period=p
-                ),
-                max_retries=AKSHARE_MAX_RETRIES,
-                base_delay=AKSHARE_BASE_DELAY,
-            )
+            with _VALUATION_FETCH_LOCK:
+                df = retry_with_backoff(
+                    lambda ind=indicator, p=period: ak.stock_zh_valuation_baidu(
+                        symbol=code, indicator=ind, period=p
+                    ),
+                    max_retries=AKSHARE_MAX_RETRIES,
+                    base_delay=AKSHARE_BASE_DELAY,
+                )
         except Exception as exc:
             warnings.append(f"{label} 历史估值获取失败：{type(exc).__name__}")
             logger.warning("估值接口失败 %s %s: %s", code, label, exc)

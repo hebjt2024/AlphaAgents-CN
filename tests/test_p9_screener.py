@@ -485,18 +485,15 @@ class ScreenerSchedulerTests(unittest.TestCase):
 
 class ScreenerFrontendTests(unittest.TestCase):
     def test_view_and_functions_are_wired(self):
-        html = (
-            Path(__file__).resolve().parents[1]
-            / "webui"
-            / "frontend"
-            / "index.html"
-        ).read_text(encoding="utf-8")
+        frontend = Path(__file__).resolve().parents[1] / "webui" / "frontend"
+        html = (frontend / "index.html").read_text(encoding="utf-8")
+        app = (frontend / "js" / "app.js").read_text(encoding="utf-8")
         self.assertIn('data-view="screener"', html)
         self.assertIn('id="view-screener"', html)
-        self.assertIn("async function runScreener()", html)
-        self.assertIn("async function loadLatestScreener()", html)
-        self.assertIn("apiFetch('/api/watchlist'", html)
-        self.assertNotIn("apiFetch('/api/watch'", html)
+        self.assertIn("async function runScreener()", app)
+        self.assertIn("async function loadLatestScreener()", app)
+        self.assertIn("apiFetch('/api/watchlist'", app)
+        self.assertNotIn("apiFetch('/api/watch'", app)
 
 
 if __name__ == "__main__":

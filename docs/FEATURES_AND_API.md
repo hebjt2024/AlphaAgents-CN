@@ -594,6 +594,53 @@ pytest tests/ -m regression -v
   Beta）；停牌按前值处理，上市前按可用权重重新归一，指标里新增
   `min_coverage` / `avg_coverage`。
 
+### 5.5.7 PIT 与退市样本口径
+
+回测结果现在附带 `pit` 对象，用来说明"这次样本在时间上是否站得住"：
+
+- 上市/退市日期存放在 `market.db` 的 `instrument_meta` 表；
+- 上市日期优先来自交易所官网名单（沪/深/北），失败时回退到本地行情首日，
+  并在 `source` 中标注 `bars_inferred`；
+- 退市名单来自沪/深交易所的终止上市列表；
+- `backtest` / `strategy-backtest` / `optimize` / `walk-forward` 都会返回
+  `pit.warnings`，前端在结果顶部显示"样本口径提示"。
+
+能识别的口径问题：
+
+| 情况 | 行为 |
+|---|---|
+| 回测起点早于上市日 | `listed_at_start=false`，提示样本实际从上市日开始 |
+| 回测期内退市 | `delisted_during_window=true`，提示期末按最后可得价格清算 |
+| 行情终点明显早于回测终点 | 提示可能是退市/停牌/数据缺失 |
+| 只有本地行情推断的上市日 | 标注 `bars_inferred`；不会因为"本地行情起点晚"就误判为未上市 |
+| 单票回测 | 始终标注生存者偏差：标的是当前可选择的股票，结论不能外推到退市样本 |
+| 历史 ST 状态 | 明确标注 `historical_st_available=false`，不假装知道历史 ST 区间 |
+
+刷新元数据（显式触发，默认不在回测路径联网）：
+
+```bash
+alphaagents instruments --refresh
+alphaagents instruments --ticker 600519 --date 2024-01-02
+alphaagents instruments --ticker 600519
+```
+
+```http
+POST /api/data/instruments/refresh?ticker=600519
+GET  /api/data/universe?date=2024-01-02&tickers=600519,000001
+```
+
+配置：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `TA_PIT_NETWORK` | `0` | 回测路径是否允许自动联网补上市/退市信息 |
+
+已知剩余边界：
+
+- 单票回测仍有**选择偏差**：你回测的是当前能选到的标的；
+- 选股/全市场筛选是实时快照，目前没有"历史某日的 PIT 股票池回测"；
+- 历史 ST/名称变更序列没有稳定免费数据源，涨跌停口径按当前名称/交易所规则估算。
+
 ### 5.6 定时任务
 
 | 环境变量 | 说明 |
@@ -954,12 +1001,16 @@ http://127.0.0.1:8000
 | GET | `/api/data/symbols` | 已缓存标的与覆盖范围 |
 | POST | `/api/data/sync` | 同步一只或多只标的到本地库 |
 | GET | `/api/data/quality` | 覆盖、新鲜度、OHLC 一致性、异常涨跌幅、长期缺口 |
+| GET | `/api/data/universe` | 查询某日 PIT 可交易标的 |
+| POST | `/api/data/instruments/refresh` | 刷新上市/退市元数据 |
 
 CLI：
 
 ```bash
 alphaagents sync 600519 --start 2015-01-01
 alphaagents data-quality 600519
+alphaagents instruments --refresh
+alphaagents instruments --ticker 600519 --date 2024-01-02
 ```
 
 ### 10.5 策略

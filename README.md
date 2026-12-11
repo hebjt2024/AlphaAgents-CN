@@ -770,6 +770,10 @@ uv run alphaagents sync 600519 --start 2015-01-01
 
 # 检查本地数据质量
 uv run alphaagents data-quality 600519
+
+# 刷新上市/退市元数据（PIT 回测口径）
+uv run alphaagents instruments --refresh
+uv run alphaagents instruments --ticker 600519 --date 2024-01-02
 ```
 
 API：

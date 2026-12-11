@@ -24,6 +24,7 @@ API 加固（见 webui/backend/{api_config,errors,security,middleware}.py）：
 
 import asyncio
 import csv
+import hashlib
 import importlib
 import io
 import logging
@@ -41,7 +42,7 @@ from typing import Any, Literal
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -4530,6 +4531,61 @@ async def api_data_quality(
         return error_payload(safe_exception_message(exc))
 
 
+@api_router.get("/data/universe", tags=["数据"], summary="查询某日 PIT 可交易标的")
+async def api_data_universe(
+    date: str | None = None,
+    tickers: str | None = None,
+):
+    try:
+        from tradingagents.services.instrument_meta import pit_universe
+
+        codes = [
+            item.strip()
+            for item in (tickers or "").replace("，", ",").split(",")
+            if item.strip()
+        ]
+        result = await run_in_threadpool(pit_universe, date, codes or None)
+        return {"success": True, **result}
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.post(
+    "/data/instruments/refresh",
+    tags=["数据"],
+    summary="刷新上市/退市元数据（PIT）",
+)
+async def api_refresh_instruments(ticker: str | None = None):
+    try:
+        from tradingagents.services.instrument_meta import (
+            refresh_delisted_catalog,
+            refresh_instrument_meta,
+            refresh_listing_catalog,
+        )
+
+        listing = await run_in_threadpool(refresh_listing_catalog, force=True)
+        catalog = await run_in_threadpool(refresh_delisted_catalog, force=True)
+        instrument = (
+            await run_in_threadpool(refresh_instrument_meta, ticker, force=True)
+            if ticker
+            else None
+        )
+        return {
+            "success": bool(
+                listing.get("success") or catalog.get("success") or instrument
+            ),
+            "listing": listing,
+            "catalog": catalog,
+            "instrument": instrument,
+        }
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
 @api_router.post("/data/sync", tags=["数据"], summary="同步标的到本地行情库")
 async def api_data_sync(request: DataSyncRequest):
     try:
@@ -5226,11 +5282,33 @@ async def metrics_endpoint():
     )
 
 
-async def serve_frontend():
+async def serve_frontend(request: Request):
     index_path = os.path.join(
         os.path.dirname(__file__), "..", "frontend", "index.html"
     )
-    return FileResponse(index_path)
+    try:
+        stat_result = os.stat(index_path)
+    except OSError:
+        return PlainTextResponse("frontend not found", status_code=404)
+    # WHY：入口 HTML 内联了全部前端逻辑，文件名不带 hash；如果浏览器按
+    # 启发式缓存，改完前端刷新也看不到变化。no-cache 要求每次使用前向
+    # 服务端确认；这里自己处理 If-None-Match，命中时返回 304，避免每次
+    # 都重传完整的 350KB HTML。
+    etag = '"' + hashlib.md5(
+        f"{stat_result.st_mtime_ns}-{stat_result.st_size}".encode(),
+        usedforsecurity=False,
+    ).hexdigest() + '"'
+    headers = {
+        "Cache-Control": "no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "ETag": etag,
+    }
+    candidates = [
+        part.strip() for part in request.headers.get("if-none-match", "").split(",")
+    ]
+    if "*" in candidates or etag in candidates:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(index_path, headers=headers)
 
 
 def _warn_if_unauthenticated(config: ApiConfig) -> None:

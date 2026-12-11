@@ -127,6 +127,27 @@ def _load_frame(ticker: str, end_date: str | None, days: int = EVALUATION_WINDOW
     return frame
 
 
+def _pit_context(
+    ticker: str, frame: pd.DataFrame, end_date: str | None, stock_name: str
+) -> dict[str, Any]:
+    """为策略回测生成 PIT/退市口径说明（网络默认关闭，见 TA_PIT_NETWORK）。"""
+    from tradingagents.services.instrument_meta import (
+        audit_backtest_sample,
+        pit_network_enabled,
+    )
+
+    end = _parse_date(end_date)
+    start = end - timedelta(days=EVALUATION_WINDOW_DAYS)
+    return audit_backtest_sample(
+        ticker,
+        start.strftime("%Y-%m-%d"),
+        end.strftime("%Y-%m-%d"),
+        frame=frame,
+        stock_name=stock_name,
+        allow_network=pit_network_enabled(),
+    )
+
+
 _STOCK_NAME_CACHE: dict[str, str] = {}
 
 
@@ -445,6 +466,8 @@ def run_strategy_backtest(
         str(stock_name).strip() if stock_name else _resolve_stock_name(ticker)
     )
     data_warnings = _data_warnings(frame, 0, n)
+    pit = _pit_context(ticker, frame, end_date, resolved_name)
+    data_warnings = list(data_warnings) + list(pit.get("warnings") or [])
     # ATR 与缺口只依赖行情：多策略回测只算一次，供所有模拟共享。
     atr_cache = atr_series(frame, EXECUTION_RULES.atr_window).tolist()
     gap_cache = {item["index"]: item for item in detect_gaps(frame)}
@@ -669,6 +692,7 @@ def run_strategy_backtest(
         "qualified_count": len(qualified),
         "min_effective_sample_size": MIN_SIGNAL_EFFECTIVE_SAMPLE,
         "data_warnings": data_warnings,
+        "pit": pit,
         "warmup_note": warmup_note,
         "warmup_affected_bars": warmup_bars,
         "fill_model": _fill_model(),
@@ -868,6 +892,8 @@ def optimize_strategy(
         str(stock_name).strip() if stock_name else _resolve_stock_name(ticker)
     )
     data_warnings = _data_warnings(frame, 0, n)
+    pit = _pit_context(ticker, frame, end_date, resolved_name)
+    data_warnings = list(data_warnings) + list(pit.get("warnings") or [])
     if days is None:
         start = 0
     else:
@@ -1032,6 +1058,7 @@ def optimize_strategy(
         "confirmation_basis": f"out_of_sample_forward_{horizon}d",
         "min_effective_sample_size": MIN_SIGNAL_EFFECTIVE_SAMPLE,
         "data_warnings": data_warnings,
+        "pit": pit,
         "warmup_note": warmup_note,
         "warmup_affected_bars": warmup_bars,
         "signal_error_count": len(all_signal_errors),
@@ -1081,6 +1108,8 @@ def walk_forward_strategy(
         str(stock_name).strip() if stock_name else _resolve_stock_name(ticker)
     )
     data_warnings = _data_warnings(frame, 0, n)
+    pit = _pit_context(ticker, frame, end_date, resolved_name)
+    data_warnings = list(data_warnings) + list(pit.get("warnings") or [])
     if days is None:
         start = 0
     else:
@@ -1325,6 +1354,7 @@ def walk_forward_strategy(
         },
         "min_effective_sample_size": MIN_SIGNAL_EFFECTIVE_SAMPLE,
         "data_warnings": data_warnings,
+        "pit": pit,
         "warmup_note": warmup_note,
         "warmup_affected_bars": warmup_bars,
         "signal_error_count": len(all_signal_errors),

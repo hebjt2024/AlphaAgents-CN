@@ -193,14 +193,11 @@ class PortfolioRiskApiTests(TempPortfolioMixin):
 
 class PortfolioRiskFrontendTests(unittest.TestCase):
     def test_risk_card_is_wired(self):
-        html = (
-            Path(__file__).resolve().parents[1]
-            / "webui"
-            / "frontend"
-            / "index.html"
-        ).read_text(encoding="utf-8")
+        frontend = Path(__file__).resolve().parents[1] / "webui" / "frontend"
+        html = (frontend / "index.html").read_text(encoding="utf-8")
+        app = (frontend / "js" / "app.js").read_text(encoding="utf-8")
         self.assertIn('id="portfolioRiskCard"', html)
-        self.assertIn("async function loadPortfolioRisk()", html)
+        self.assertIn("async function loadPortfolioRisk()", app)
 
 
 if __name__ == "__main__":
