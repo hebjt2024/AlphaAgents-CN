@@ -215,37 +215,25 @@ def get_global_news(
 # =============================================================================
 @tool  # 注册为 LangChain 工具
 def get_insider_transactions(
-    # ticker 参数：股票代码
-    # 这个工具只需要股票代码，不需要日期范围
-    # 因为内部人交易数据通常返回最近的记录
     ticker: Annotated[str, "ticker symbol"],
+    curr_date: Annotated[str, "Current analysis date in yyyy-mm-dd format"] = None,
 ) -> str:
     """
-    获取指定公司的内部人交易信息
-
-    内部人交易（Insider Trading）指公司高管、董事、大股东等内部人员
-    买卖本公司股票的行为。合法的内部人交易需要向 SEC 报告并公开披露。
-
-    内部人交易的关键信号：
-    - 集群买入（Cluster Buying）：多位内部人同时买入，通常是非常积极的信号
-    - 大额买入：内部人投入大量自有资金购买股票，表明对公司的强烈信心
-    - 首次买入：此前从未买入的内部人开始购买，可能预示积极变化
-    - 持续卖出：内部人持续减持可能是警示信号（但需判断原因）
-
-    参数：
-        ticker (str): 公司股票代码，例如 "AAPL"、"MSFT"
-
-    返回：
-        str: 内部人交易数据报告，包含交易人、交易类型、交易数量、交易价格等信息
-
-    注意事项：
-        - 内部人卖出不一定总是负面信号（可能是个人财务规划、税务原因）
-        - 内部人买入通常比卖出更具信号价值（因为买入的理由更单一：看好公司）
-        - 需要结合交易规模和内部人职位来判断信号强度
-        - CEO/CFO 的交易比普通董事的交易更具参考价值
+    获取指定公司的内部人交易/重要股东持股变动信息（支持历史分析日期 PIT 过滤）。
     """
-    # 调用统一路由接口，将请求转发到配置的新闻数据供应商
-    # 只有一个参数 ticker 透传给供应商实现函数
+    resolved = curr_date
+    if not resolved:
+        try:
+            from tradingagents.runtime import get_current_trade_date
+
+            resolved = get_current_trade_date()
+        except Exception:
+            resolved = None
+    if resolved:
+        return wrap_untrusted(
+            route_to_vendor("get_insider_transactions", ticker, resolved),
+            "insider_transactions",
+        )
     return wrap_untrusted(
         route_to_vendor("get_insider_transactions", ticker),
         "insider_transactions",

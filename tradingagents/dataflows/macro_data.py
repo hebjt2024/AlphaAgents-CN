@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from datetime import date
 from typing import Any
 
 import pandas as pd
+
+from tradingagents.timeutil import today_cn
 
 from . import akshare_adapter as adapter
 
@@ -28,26 +31,43 @@ MACRO_TTL = 6 * 3600.0
 MARGIN_TTL = 1800.0
 ROTATION_TTL = 600.0
 ETF_TTL = 300.0
-_CACHE: dict[str, tuple[float, Any]] = {}
+NEGATIVE_TTL = 60.0
+_CACHE_MAX_SIZE = 256
+_CACHE: dict[str, tuple[float, float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def clear_macro_cache() -> None:
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _cache_get(key: str, ttl: float) -> Any:
-    item = _CACHE.get(key)
-    if item is None:
-        return None
-    timestamp, value = item
-    if time.time() - timestamp > ttl:
-        _CACHE.pop(key, None)
-        return None
-    return value
+    now = time.time()
+    with _CACHE_LOCK:
+        item = _CACHE.get(key)
+        if item is None:
+            return None
+        timestamp, custom_ttl, value = item
+        effective = min(ttl, custom_ttl) if custom_ttl > 0 else ttl
+        if now - timestamp > effective:
+            _CACHE.pop(key, None)
+            return None
+        return value
 
 
-def _cache_set(key: str, value: Any) -> Any:
-    _CACHE[key] = (time.time(), value)
+def _cache_set(key: str, value: Any, ttl: float | None = None) -> Any:
+    now = time.time()
+    is_failure = isinstance(value, dict) and value.get("success") is False
+    effective = NEGATIVE_TTL if (is_failure and ttl is None) else (ttl or 0.0)
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX_SIZE:
+            oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[
+                : _CACHE_MAX_SIZE // 2
+            ]
+            for old_key, _ in oldest:
+                _CACHE.pop(old_key, None)
+        _CACHE[key] = (now, effective, value)
     return value
 
 
@@ -365,7 +385,7 @@ def get_macro_indicators(curr_date: str | None = None) -> dict[str, Any]:
     summary = "；".join(summary_bits) or "宏观数据暂不完整"
     result = {
         "success": bool(items),
-        "as_of": date.today().isoformat(),
+        "as_of": today_cn().isoformat(),
         "items": items,
         "summary": summary,
         "warnings": warnings,
@@ -598,7 +618,7 @@ def get_industry_rotation(
 
     result = {
         "success": True,
-        "as_of": date.today().isoformat(),
+        "as_of": today_cn().isoformat(),
         "items": _items(merged.head(limit)),
         "bottom": _items(merged.tail(min(10, len(merged))).iloc[::-1]),
         "summary": (
@@ -689,7 +709,7 @@ def get_etf_flows(
 
     result = {
         "success": True,
-        "as_of": date.today().isoformat(),
+        "as_of": today_cn().isoformat(),
         "items": _items(frame.head(limit)),
         "outflow": _items(frame.tail(min(10, len(frame))).iloc[::-1]),
         "summary": (
@@ -727,7 +747,7 @@ def get_macro_dashboard(curr_date: str | None = None) -> dict[str, Any]:
         "success": bool(
             macro.get("success") or margin.get("success") or rotation.get("success")
         ),
-        "as_of": date.today().isoformat(),
+        "as_of": today_cn().isoformat(),
         "macro": macro,
         "margin": margin,
         "rotation": rotation,

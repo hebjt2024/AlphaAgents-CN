@@ -86,8 +86,16 @@ class DataMappingTests(unittest.TestCase):
         self.assertEqual(
             baostock_adapter._latest_report_period("2026-07-15"), (2026, 1)
         )
+        # 2026-02-01 尚未到 2025 年报法定披露截止日（4-30），PIT 应回退至 2025 三季报
         self.assertEqual(
-            baostock_adapter._latest_report_period("2026-02-01"), (2025, 4)
+            baostock_adapter._latest_report_period("2026-02-01"), (2025, 3)
+        )
+        # 2026-08-15 尚未到 2026 中报法定披露截止日（8-31），仍取 2026 一季报
+        self.assertEqual(
+            baostock_adapter._latest_report_period("2026-08-15"), (2026, 1)
+        )
+        self.assertEqual(
+            baostock_adapter._latest_report_period("2026-09-01"), (2026, 2)
         )
 
 

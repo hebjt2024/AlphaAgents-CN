@@ -142,6 +142,10 @@ _RATE_LIMIT_PATTERNS = (
     "too many requests",
     "rate limit",
     "ratelimit",
+    "remotedisconnected",
+    "connection aborted",
+    "connection reset",
+    "connection broken",
     "限流",
     "频率限制",
     "请求过于频繁",
@@ -967,6 +971,8 @@ def get_stock_hist_with_fallback(
     # 第 1 级：东方财富（主数据源）
     # ------------------------------------------------------------------
     df = None
+    last_rate_limit: Exception | None = None
+    last_timeout: Exception | None = None
     hist_func = _ak_func("stock_zh_a_hist_em", "stock_zh_a_hist")
     try:
         if hist_func is None:
@@ -982,6 +988,12 @@ def get_stock_hist_with_fallback(
             max_retries=2,
             base_delay=2.0,
         )
+    except AkShareRateLimitError as exc:
+        last_rate_limit = exc
+        df = None
+    except AkShareTimeoutError as exc:
+        last_timeout = exc
+        df = None
     except Exception:
         # 东方财富被限流 / 网络阻断 / 超时：捕获异常，降级到备选源
         df = None
@@ -1000,8 +1012,12 @@ def get_stock_hist_with_fallback(
             return _apply_realtime_overlay(normalized, code, end_ak)
 
     # 北交所：新浪 / 腾讯历史接口目前不提供北交所数据，
-    # 直接返回空，避免两次无谓的网络请求与等待。
+    # 若主源是限流/超时则显式抛出以便路由层熔断与降级 BaoStock。
     if is_beijing(code):
+        if last_rate_limit is not None:
+            raise last_rate_limit
+        if last_timeout is not None:
+            raise last_timeout
         return pd.DataFrame()
 
     # ------------------------------------------------------------------
@@ -1101,7 +1117,12 @@ def get_stock_hist_with_fallback(
                 _attach_source_notes(normalized, *notes), code, end_ak
             )
 
-    # 三个数据源全部失败，返回空 DataFrame，由调用方处理
+    # 三个数据源全部失败：若曾触发限流或超时，向上抛出以便路由层熔断与降级，
+    # 避免被误判为 "No data"（该标的没有数据）。
+    if last_rate_limit is not None:
+        raise last_rate_limit
+    if last_timeout is not None:
+        raise last_timeout
     return pd.DataFrame()
 
 
@@ -1718,19 +1739,25 @@ def get_akshare_fundamentals(
         except Exception:
             info_dict = {}
 
-        # ---- 2. 实时估值快照 ----
+        from tradingagents.timeutil import today_cn
+
+        _today = today_cn().isoformat()
+        is_historical = bool(curr_date and str(curr_date)[:10] < _today)
+
+        # ---- 2. 实时估值快照（历史分析日跳过实时快照，避免未来数据泄漏）----
         spot = {}
-        try:
-            spot_df = _get_spot_snapshot()
-            code_col = _find_code_column(spot_df)
-            if spot_df is not None and not spot_df.empty and code_col:
-                matched = spot_df[
-                    spot_df[code_col].astype(str).str.zfill(6) == code
-                ]
-                if not matched.empty:
-                    spot = matched.iloc[0].to_dict()
-        except Exception:
-            spot = {}
+        if not is_historical:
+            try:
+                spot_df = _get_spot_snapshot()
+                code_col = _find_code_column(spot_df)
+                if spot_df is not None and not spot_df.empty and code_col:
+                    matched = spot_df[
+                        spot_df[code_col].astype(str).str.zfill(6) == code
+                    ]
+                    if not matched.empty:
+                        spot = matched.iloc[0].to_dict()
+            except Exception:
+                spot = {}
 
         # ---- 3. 最近一期财务关键指标 ----
         abstract = {}
@@ -1743,10 +1770,7 @@ def get_akshare_fundamentals(
         # 仅当分析日早于今天时才请求历史估值：当天/无日期时实时快照即可，
         # 从而避免每次分析都多打一次重量级接口。
         valuation = {}
-        from tradingagents.timeutil import today_cn
-
-        _today = today_cn().isoformat()
-        if curr_date and str(curr_date)[:10] < _today:
+        if is_historical:
             try:
                 valuation = _fetch_historical_valuation(code, curr_date)
             except Exception:
@@ -1755,10 +1779,22 @@ def get_akshare_fundamentals(
         if not info_dict and not spot and not abstract and not valuation:
             return f"No fundamentals data found for '{ticker}'"
 
+        # 历史分析时剔除 info_dict 中随时间变化的实时市值/最新价格/当前简称等字段，
+        # 仅保留静态基础属性（行业、上市时间等），防止未来信息污染历史分析。
+        if is_historical:
+            static_info = {
+                k: v
+                for k, v in info_dict.items()
+                if k in ("行业", "上市时间", "股票代码")
+            }
+            sources_order = (valuation, abstract, static_info)
+        else:
+            sources_order = (valuation, spot, info_dict, abstract)
+
         def pick(*names):
-            """按 valuation -> spot -> info -> abstract 的优先级取第一个有效值。"""
+            """按优先级取第一个有效值（历史模式不含实时快照）。"""
             for name in names:
-                for source in (valuation, spot, info_dict, abstract):
+                for source in sources_order:
                     if name in source:
                         value = source[name]
                         if value is not None and value != "" and value != "-":
@@ -1805,18 +1841,17 @@ def get_akshare_fundamentals(
         for warning in risk_warnings(code, str(stock_name) if stock_name else ""):
             lines.append(f"风险提示: {warning}")
 
-        # 历史分析时明确提示哪些字段是实时快照，避免被误当作历史值
-        today = today_cn().isoformat()
-        if curr_date and str(curr_date)[:10] < today:
+        # 历史分析时明确提示口径，避免误导
+        if is_historical:
             if valuation:
                 lines.append(
-                    "数据说明: PE/PB/市销率/股息率已使用分析日及之前的历史估值；"
-                    "市值/换手率/量比等仍为当前实时快照。"
+                    "数据说明: PE(TTM)/PB 已使用分析日及之前的历史估值；"
+                    "为防止未来函数，历史分析已屏蔽当前实时快照的市值/换手率/量比。"
                 )
             else:
                 lines.append(
-                    "数据说明: 市值/PE/PB/换手率等来自当前实时快照，"
-                    "并非分析日历史值，历史时点判断请谨慎使用。"
+                    "数据说明: 历史分析已屏蔽当前实时快照（市值/换手率/量比），"
+                    "且未能取得分析日历史估值，仅提供截至分析日已披露的财报指标。"
                 )
 
         header = f"# Company Fundamentals for {code}\n"
@@ -1903,15 +1938,22 @@ def _fetch_financial_statement_ths(
     # 同花顺数据中"报告期"列在"按年度"模式下是 int，在"按报告期"模式下是 str。
     if curr_date:
         cutoff_iso = str(curr_date)[:10]
+        if "报告期" not in df.columns:
+            return f"No {statement_name.lower()} data found for '{code}' before {curr_date} (missing report period column)"
         try:
             mask = []
             for value in df["报告期"].tolist():
                 available = report_available_date(value)
                 mask.append(bool(available) and available <= cutoff_iso)
             df = df[mask]
-        except Exception:
-            # 过滤失败时不影响主流程，返回全部数据
-            pass
+        except Exception as exc:
+            # 历史 PIT 过滤失败必须 fail-closed，绝不放行全部未来财报
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning(
+                "财报 PIT 过滤失败 (%s %s): %s", code, curr_date, exc
+            )
+            return f"No {statement_name.lower()} data found for '{code}' before {curr_date} (PIT filter error)"
 
     # 报告期按从新到旧排序，再限制数量，避免输出过大且保证顺序稳定
     try:
@@ -2585,6 +2627,18 @@ def get_akshare_dragon_tiger(
         "上榜后5日",
         "上榜后10日",
     ]
+    # 防未来函数：当上榜日距分析日不足对应交易日窗口时，清空上榜后 1/5/10 日涨跌幅。
+    post_days_map = {"上榜后1日": 2, "上榜后5日": 8, "上榜后10日": 16}
+    if "_date" in matched.columns:
+        cutoff_d = end_dt.date()
+        for col, min_cal_days in post_days_map.items():
+            if col in matched.columns:
+                mask_future = matched["_date"].dt.date.map(
+                    lambda d, req=min_cal_days: (cutoff_d - d).days < req
+                )
+                if mask_future.any():
+                    matched.loc[mask_future, col] = None
+
     available = [c for c in matched.columns if c != "_date"]
     ordered = [c for c in preferred if c in available]
     ordered += [c for c in available if c not in ordered]
@@ -2638,13 +2692,20 @@ def get_akshare_news(
                 f"This may be due to limited news coverage or API restrictions."
             )
 
-        # 按日期范围过滤
+        # 按日期范围过滤（errors="coerce" 防止单条脏时间导致整次崩溃）
+        time_col = None
         if "发布时间" in df.columns:
-            df["发布时间"] = pd.to_datetime(df["发布时间"])
-            df = df[(df["发布时间"] >= start_dt) & (df["发布时间"] <= end_dt + relativedelta(days=1))]
+            time_col = "发布时间"
         elif "日期" in df.columns:
-            df["日期"] = pd.to_datetime(df["日期"])
-            df = df[(df["日期"] >= start_dt) & (df["日期"] <= end_dt + relativedelta(days=1))]
+            time_col = "日期"
+        if time_col:
+            df = df.copy()
+            df["_pub_dt"] = pd.to_datetime(df[time_col], errors="coerce")
+            df = df.dropna(subset=["_pub_dt"])
+            df = df[
+                (df["_pub_dt"] >= start_dt)
+                & (df["_pub_dt"] < end_dt + relativedelta(days=1))
+            ].sort_values("_pub_dt", ascending=False)
 
         if df.empty:
             return (
@@ -2652,23 +2713,39 @@ def get_akshare_news(
                 f"The stock may have no significant news in this period."
             )
 
-        # 构建 Markdown 格式新闻
-        # 注意：AkShare stock_news_em 实际返回列名为
-        #   关键词 / 新闻标题 / 新闻内容 / 发布时间 / 文章来源 / 新闻链接
-        # 旧代码读取的是 "标题" / "内容"，导致所有新闻标题都变成 No title、正文为空。
+        # 构建 Markdown 格式新闻：附带发布时间、信源分级、跨媒体标题去重、合理截断
         news_str = ""
+        seen_titles: set[str] = set()
         count = 0
+        max_items = 30
         for _, row in df.iterrows():
-            title = row.get("新闻标题", row.get("标题", row.get("title", "No title")))
-            content = row.get("新闻内容", row.get("内容", row.get("content", "")))
-            source = row.get("文章来源", row.get("source", "Unknown"))
-            url = row.get("新闻链接", row.get("url", ""))
+            if count >= max_items:
+                break
+            title = str(row.get("新闻标题", row.get("标题", row.get("title", "No title"))) or "").strip()
+            norm_title = "".join(ch for ch in title.lower() if ch.isalnum())
+            if norm_title and norm_title in seen_titles:
+                continue
+            if norm_title:
+                seen_titles.add(norm_title)
 
-            news_str += f"### {title} (source: {source})\n"
-            if content and isinstance(content, str) and len(content) > 200:
-                content = content[:200] + "..."
-            if content:
-                news_str += f"{content}\n"
+            content = row.get("新闻内容", row.get("内容", row.get("content", "")))
+            source = str(row.get("文章来源", row.get("source", "Unknown")) or "Unknown").strip()
+            url = str(row.get("新闻链接", row.get("url", "")) or "").strip()
+            pub_str = ""
+            if "_pub_dt" in df.columns and pd.notna(row.get("_pub_dt")):
+                pub_str = pd.Timestamp(row["_pub_dt"]).strftime("%Y-%m-%d %H:%M")
+
+            tier = _news_authority_label(source)
+            meta_parts = [f"source: {source}", f"信源分级: {tier}"]
+            if pub_str:
+                meta_parts.append(f"时间: {pub_str}")
+            news_str += f"### {title} ({' | '.join(meta_parts)})\n"
+            if content and isinstance(content, str):
+                content = content.strip()
+                if len(content) > 400:
+                    content = content[:400] + "..."
+                if content:
+                    news_str += f"{content}\n"
             if url:
                 news_str += f"Link: {url}\n"
             news_str += "\n"
@@ -2678,6 +2755,18 @@ def get_akshare_news(
 
     except Exception:
         raise
+
+
+def _news_authority_label(source: str) -> str:
+    """按媒体/渠道名称给出权威度标签，帮助 LLM 区分官方公告、主流财经与自媒体。"""
+    text = str(source or "")
+    if any(k in text for k in ("交易所", "巨潮", "证监会", "央行", "发改委", "国务院", "财政部", "公告", "新华社", "央视", "CCTV")):
+        return "T1-官方/权威"
+    if any(k in text for k in ("财联社", "证券时报", "上海证券报", "中国证券报", "证券日报", "第一财经", "界面", "澎湃", "华尔街见闻", "路透", "彭博", "CLS")):
+        return "T2-一线财经"
+    if any(k in text for k in ("东方财富", "同花顺", "新浪", "每日经济", "21世纪", "券商", "研报", "互动易", "e互动")):
+        return "T3-财经平台/机构"
+    return "T4-一般媒体/社媒"
 
 
 # ============================================================================
@@ -2690,13 +2779,13 @@ def get_akshare_global_news(
     limit: Annotated[int, "最大返回数量"] = 10,
 ) -> str:
     """
-    获取全球/宏观新闻。
+    获取全球/宏观新闻：并行/合并拉取 **财联社 7x24 电报** 与 **央视新闻联播**。
 
-    使用 AkShare 的 news_cctv() 接口获取央视新闻联播文本，
-    作为宏观政策新闻的替代来源。
-
-    注意：AkShare 没有直接对应 yfinance 的全球市场新闻接口，
-    但 news_cctv() 提供了重要的宏观政策信息，对 A 股分析有参考价值。
+    WHY 不再"新闻联播有数据就跳过财联社"：
+    新闻联播 19:00 才播报且偏宏观通稿，而财联社电报是 A 股盘中时效性最高的
+    7x24 突发快讯源。两者定位互补，合并输出并带发布时间与正文摘要，去重后按
+    时间倒序返回。若全部源均失败，返回 ``No macro news available...``（可被
+    路由层识别为失败而非缓存成成功结果）。
     """
     _require_akshare()
 
@@ -2704,89 +2793,32 @@ def get_akshare_global_news(
         curr_dt = datetime.strptime(curr_date, "%Y-%m-%d")
         start_dt = curr_dt - relativedelta(days=look_back_days)
         start_date = start_dt.strftime("%Y-%m-%d")
+        end_exclusive = curr_dt + relativedelta(days=1)
 
-        news_str = ""
+        entries: list[tuple[pd.Timestamp, str, str, str]] = []
+        last_rate_limit: Exception | None = None
 
+        # ---- 1. 财联社 7x24 电报（优先：实时盘中快讯 + 正文 + 时间戳）----
         try:
-            # 使用重试机制获取央视新闻联播（宏观政策新闻的重要来源）
-            # 启用超时机制，因为news_cctv可能需要较长时间下载数据
-            cctv_func = _ak_func("alternative_news_cctv", "news_cctv")
-            if cctv_func is None:
-                raise RuntimeError("当前 AkShare 版本没有央视新闻接口")
-
-            def _call_cctv():
-                try:
-                    return cctv_func()
-                except TypeError:
-                    # 新版接口按日期单日抓取
-                    return cctv_func(date=curr_dt.strftime("%Y%m%d"))
-
-            cctv_news = retry_with_backoff(
-                _call_cctv,
-                max_retries=2,  # 减少重试次数，避免长时间等待
-                base_delay=AKSHARE_BASE_DELAY,
-                timeout=60,  # 设置较长的超时时间（60秒）
-                use_timeout=True,
+            cls_func = _ak_func(
+                "stock_news_global_cls", "stock_info_global_cls"
             )
-            if cctv_news is not None and not cctv_news.empty:
-                # 按日期过滤
-                if "date" in cctv_news.columns or "日期" in cctv_news.columns:
-                    date_col = "date" if "date" in cctv_news.columns else "日期"
-                    cctv_news[date_col] = pd.to_datetime(cctv_news[date_col])
-                    cctv_news = cctv_news[
-                        (cctv_news[date_col] >= start_dt) &
-                        (cctv_news[date_col] <= curr_dt + relativedelta(days=1))
-                    ]
-
-                for _, row in cctv_news.head(limit).iterrows():
-                    title = row.get("title", row.get("标题", "No title"))
-                    content = row.get("content", row.get("内容", ""))
-                    news_str += f"### {title} (source: CCTV)\n"
-                    if content:
-                        content_str = str(content)
-                        if len(content_str) > 300:
-                            content_str = content_str[:300] + "..."
-                        news_str += f"{content_str}\n"
-                    news_str += "\n"
-        except (AkShareTimeoutError, Exception):
-            # 超时或其他异常，继续尝试下一个数据源
-            pass
-
-        if not news_str:
-            # 如果央视新闻获取失败，尝试获取财联社电报
-            try:
-                cls_func = _ak_func(
-                    "stock_news_global_cls", "stock_info_global_cls"
-                )
-                if cls_func is None:
-                    raise RuntimeError("当前 AkShare 版本没有财联社电报接口")
-                # 使用重试机制获取财联社电报
-                # 启用超时机制
+            if cls_func is not None:
                 cls_telegraph = retry_with_backoff(
                     lambda: cls_func(),
-                    max_retries=2,  # 减少重试次数
+                    max_retries=1,
                     base_delay=AKSHARE_BASE_DELAY,
-                    timeout=30,  # 设置超时时间（30秒）
+                    timeout=20,
                     use_timeout=True,
                 )
                 if cls_telegraph is not None and not cls_telegraph.empty:
                     cls_df = cls_telegraph.copy()
-                    # 财联社电报只返回最近数据。历史分析时必须按日期过滤，
-                    # 否则会把当前/未来新闻注入历史时点分析（未来函数）。
                     date_col = next(
-                        (
-                            c
-                            for c in ("发布日期", "日期", "date")
-                            if c in cls_df.columns
-                        ),
+                        (c for c in ("发布日期", "日期", "date") if c in cls_df.columns),
                         None,
                     )
                     time_col = next(
-                        (
-                            c
-                            for c in ("发布时间", "时间", "time")
-                            if c in cls_df.columns
-                        ),
+                        (c for c in ("发布时间", "时间", "time") if c in cls_df.columns),
                         None,
                     )
                     if date_col:
@@ -2797,33 +2829,110 @@ def get_akshare_global_news(
                         cls_df = cls_df.dropna(subset=["_dt"])
                         cls_df = cls_df[
                             (cls_df["_dt"] >= start_dt)
-                            & (cls_df["_dt"] <= curr_dt + relativedelta(days=1))
-                        ]
+                            & (cls_df["_dt"] < end_exclusive)
+                        ].sort_values("_dt", ascending=False)
                     else:
-                        # 无法判断时间时不返回，宁可缺失也不泄漏未来数据
                         cls_df = cls_df.iloc[0:0]
 
                     title_col = next(
                         (c for c in ("标题", "title") if c in cls_df.columns),
                         None,
                     )
-                    for _, row in cls_df.head(limit).iterrows():
-                        if title_col:
-                            title = str(row.get(title_col, "No title"))
-                        else:
-                            title = str(row.iloc[0]) if len(row) > 0 else "No title"
-                        news_str += f"### {title} (source: CLS Telegraph)\n\n"
-            except (AkShareTimeoutError, Exception):
-                # 超时或其他异常，继续
-                pass
+                    content_col = next(
+                        (c for c in ("内容", "content", "摘要") if c in cls_df.columns),
+                        None,
+                    )
+                    for _, row in cls_df.head(max(limit, 15)).iterrows():
+                        body = str(row.get(content_col, "") or "").strip() if content_col else ""
+                        title = str(row.get(title_col, "") or "").strip() if title_col else ""
+                        if not title and body:
+                            title = body[:60] + ("..." if len(body) > 60 else "")
+                        if not title:
+                            continue
+                        if len(body) > 400:
+                            body = body[:400] + "..."
+                        entries.append((pd.Timestamp(row["_dt"]), title, body, "CLS Telegraph"))
+        except AkShareRateLimitError as exc:
+            last_rate_limit = exc
+        except (AkShareTimeoutError, Exception):
+            pass
 
-        if not news_str:
+        # ---- 2. 央视新闻联播（宏观政策源，始终补充而非互斥）----
+        try:
+            cctv_func = _ak_func("alternative_news_cctv", "news_cctv")
+            if cctv_func is not None:
+                date_str = curr_dt.strftime("%Y%m%d")
+
+                def _call_cctv():
+                    try:
+                        return cctv_func(date=date_str)
+                    except TypeError:
+                        return cctv_func()
+
+                cctv_news = retry_with_backoff(
+                    _call_cctv,
+                    max_retries=1,
+                    base_delay=AKSHARE_BASE_DELAY,
+                    timeout=30,
+                    use_timeout=True,
+                )
+                if cctv_news is not None and not cctv_news.empty:
+                    cctv_df = cctv_news.copy()
+                    date_col = next(
+                        (c for c in ("date", "日期") if c in cctv_df.columns),
+                        None,
+                    )
+                    if date_col:
+                        cctv_df["_dt"] = pd.to_datetime(cctv_df[date_col], errors="coerce")
+                        cctv_df = cctv_df.dropna(subset=["_dt"])
+                        cctv_df = cctv_df[
+                            (cctv_df["_dt"] >= start_dt)
+                            & (cctv_df["_dt"] < end_exclusive)
+                        ].sort_values("_dt", ascending=False)
+                    else:
+                        cctv_df["_dt"] = pd.Timestamp(curr_dt)
+
+                    for _, row in cctv_df.head(max(limit // 2, 5)).iterrows():
+                        title = str(row.get("title", row.get("标题", "")) or "").strip()
+                        if not title:
+                            continue
+                        content = str(row.get("content", row.get("内容", "")) or "").strip()
+                        if len(content) > 350:
+                            content = content[:350] + "..."
+                        entries.append((pd.Timestamp(row["_dt"]), title, content, "CCTV"))
+        except AkShareRateLimitError as exc:
+            last_rate_limit = exc
+        except (AkShareTimeoutError, Exception):
+            pass
+
+        if not entries:
+            if last_rate_limit is not None:
+                raise last_rate_limit
             return (
-                f"## Global Market News (AkShare), from {start_date} to {curr_date}:\n\n"
-                f"No macro news available for this period. "
-                f"Note: AkShare provides China-focused data. "
-                f"For global market news, consider using yfinance as a fallback."
+                f"No macro news available from {start_date} to {curr_date} "
+                f"(AkShare CLS/CCTV returned empty)."
             )
+
+        # 按时间倒序 + 标题去重
+        entries.sort(key=lambda item: item[0], reverse=True)
+        seen: set[str] = set()
+        news_str = ""
+        emitted = 0
+        for dt_val, title, body, source in entries:
+            if emitted >= max(1, int(limit)):
+                break
+            norm = "".join(ch for ch in title.lower() if ch.isalnum())
+            if norm and norm in seen:
+                continue
+            if norm:
+                seen.add(norm)
+            tier = _news_authority_label(source)
+            ts = dt_val.strftime("%Y-%m-%d %H:%M") if (dt_val.hour or dt_val.minute) else dt_val.strftime("%Y-%m-%d")
+            news_str += f"### {title} (source: {source} | 信源分级: {tier} | 时间: {ts})\n"
+            if body:
+                news_str += f"{body}\n"
+            news_str += "\n"
+            emitted += 1
 
         return f"## Global Market News (AkShare), from {start_date} to {curr_date}:\n\n{news_str}"
 

@@ -248,7 +248,17 @@ def create_bull_researcher(llm, memory):
         #   {current_response}：熊市分析师的最新论点（需要反驳的目标）
         #   {past_memory_str}：历史经验教训
         # ====================================================================
+        from tradingagents.agents.utils.agent_utils import (
+            build_instrument_context,
+        )
+
+        instrument_context = build_instrument_context(
+            state.get("company_of_interest", ""),
+            state.get("analysis_horizon", "medium"),
+        )
         prompt = f"""你是一名牛市分析师，主张投资该股票。你的任务是构建一份有力、基于证据的论点，强调增长潜力、竞争优势和积极的市场指标。请利用提供的研究和数据，有效回应质疑并反驳看空论点。
+
+{instrument_context}
 
 重点关注以下要点：
 - 增长潜力（Growth Potential）：突出公司的市场机会、营收预测和可扩展性。

@@ -93,7 +93,11 @@ def decide_overlay(
     if realtime.market_session().get("status") != "closed":
         return OverlayResult("skipped")
 
-    quote = realtime.get_realtime_quote(ticker)
+    # 收盘补 bar 必须请求最新快照（跳过 5 分钟东财旧缓存），防止 15:01 读到 14:56 盘中价
+    try:
+        quote = realtime.get_realtime_quote(ticker, fresh=True)
+    except TypeError:
+        quote = realtime.get_realtime_quote(ticker)
     if not quote:
         return OverlayResult("stale", reason="实时快照也不可用")
     price = float(quote.get("price") or 0)

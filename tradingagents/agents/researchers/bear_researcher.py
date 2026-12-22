@@ -233,7 +233,17 @@ def create_bear_researcher(llm, memory):
         #   {current_response}：牛市分析师的最新论点（需要反驳的目标）
         #   {past_memory_str}：历史经验教训
         # ====================================================================
+        from tradingagents.agents.utils.agent_utils import (
+            build_instrument_context,
+        )
+
+        instrument_context = build_instrument_context(
+            state.get("company_of_interest", ""),
+            state.get("analysis_horizon", "medium"),
+        )
         prompt = f"""你是一名熊市分析师，负责论证不应投资该股票。你的目标是提出逻辑严密的论点，强调风险、挑战以及负面指标。请利用提供的研究和数据，突出潜在的不利因素并有效反驳看多论点。
+
+{instrument_context}
 
 重点关注以下要点：
 

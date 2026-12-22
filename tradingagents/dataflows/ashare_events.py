@@ -75,30 +75,49 @@ _SNAPSHOT_TTL = 3600.0
 
 _RESULT_CACHE = {}
 _RESULT_TTL = 900.0
+_NEGATIVE_TTL = 60.0
+_CACHE_MAX_SIZE = 512
+_CACHE_LOCK = threading.Lock()
 
 _MISS = object()
 
 
 def clear_caches():
     """清空本模块全部 TTL 缓存（测试与手动刷新时使用）。"""
-    for cache in (_VALUATION_CACHE, _MARKET_CACHE, _SNAPSHOT_CACHE, _RESULT_CACHE):
-        cache.clear()
+    with _CACHE_LOCK:
+        for cache in (_VALUATION_CACHE, _MARKET_CACHE, _SNAPSHOT_CACHE, _RESULT_CACHE):
+            cache.clear()
 
 
 def _cache_get(cache, key, ttl):
-    """读取 TTL 缓存；未命中或已过期返回 _MISS 哨兵。"""
-    item = cache.get(key)
-    if not item:
-        return _MISS
-    if time.time() - item[0] >= ttl:
-        cache.pop(key, None)
-        return _MISS
-    return item[1]
+    """读取 TTL 缓存；未命中或已过期返回 _MISS 哨兵（线程安全）。"""
+    now = time.time()
+    with _CACHE_LOCK:
+        item = cache.get(key)
+        if not item:
+            return _MISS
+        stored_at = item[0]
+        custom_ttl = item[2] if len(item) >= 3 else 0.0
+        effective_ttl = min(ttl, custom_ttl) if custom_ttl > 0 else ttl
+        if now - stored_at >= effective_ttl:
+            cache.pop(key, None)
+            return _MISS
+        return item[1]
 
 
-def _cache_set(cache, key, payload):
-    """写入 TTL 缓存，返回 payload 方便链式使用。"""
-    cache[key] = (time.time(), payload)
+def _cache_set(cache, key, payload, ttl=0.0):
+    """写入 TTL 缓存，支持失败负缓存短 TTL 与容量上限（线程安全）。"""
+    now = time.time()
+    is_failed = isinstance(payload, dict) and payload.get("success") is False
+    effective_ttl = _NEGATIVE_TTL if (is_failed and not ttl) else float(ttl or 0.0)
+    with _CACHE_LOCK:
+        if len(cache) >= _CACHE_MAX_SIZE:
+            oldest = sorted(cache.items(), key=lambda kv: kv[1][0])[
+                : _CACHE_MAX_SIZE // 2
+            ]
+            for old_key, _ in oldest:
+                cache.pop(old_key, None)
+        cache[key] = (now, payload, effective_ttl)
     return payload
 
 
@@ -862,7 +881,7 @@ def _disclosure_items(frame, code):
     return items, ""
 
 
-def get_report_disclosure_calendar(ticker=None, period=None) -> dict:
+def get_report_disclosure_calendar(ticker=None, period=None, curr_date=None) -> dict:
     """获取沪深京上市公司财报**预约披露日**（巨潮资讯）。
 
     WHY：A 股定期报告在正式披露前会先公布预约日期，且日期可变更。
@@ -877,6 +896,7 @@ def get_report_disclosure_calendar(ticker=None, period=None) -> dict:
       ticker: 可选，A 股代码；不传则返回全市场样本
       period: 报告期标签，如 "2025年报"、"2026一季"、"2026半年"；
               默认取当前/最近一期
+      curr_date: 可选，分析基准日 YYYY-MM-DD；历史日期会屏蔽晚于基准日的实际披露日
 
     返回：
       dict，包含 success/ticker/period/items/summary/warnings。
@@ -894,7 +914,10 @@ def get_report_disclosure_calendar(ticker=None, period=None) -> dict:
         result.update({"period": "", "items": []})
         return result
 
-    today = today_cn()
+    today = _parse_cutoff(curr_date) if curr_date else today_cn()
+    if today is None:
+        today = today_cn()
+    cutoff_iso = today.isoformat()
     warnings = []
 
     if period:
@@ -951,6 +974,16 @@ def get_report_disclosure_calendar(ticker=None, period=None) -> dict:
             return result
 
     items, note = _disclosure_items(frame, code)
+    # 历史分析 PIT 防护：实际披露日晚于分析基准日时屏蔽 actual_date/change_reason
+    if curr_date:
+        sanitized = []
+        for item in items:
+            copy_item = dict(item)
+            if copy_item.get("actual_date") and copy_item["actual_date"] > cutoff_iso:
+                copy_item["actual_date"] = ""
+                copy_item["change_reason"] = ""
+            sanitized.append(copy_item)
+        items = sanitized
     if note:
         warnings.append(note)
     if code and not items:
@@ -1287,6 +1320,14 @@ def get_dividend_schedule(ticker, days=90, today=None) -> dict:
             continue
 
         for _, row in matched.iterrows():
+            # PIT 防护：分红方案公告日晚于基准日则不可见，避免历史回溯泄漏未来分红方案
+            notice_date = _to_date(
+                row.get("最新公告日期")
+                or row.get("预案公告日")
+                or row.get("公告日期")
+            )
+            if notice_date is not None and notice_date > base_date:
+                continue
             ex_date = _to_date(row.get("除权除息日"))
             if ex_date is None or ex_date < base_date or ex_date > window_end:
                 continue
@@ -1448,45 +1489,74 @@ def _fetch_balance_snapshot(code, cutoff):
         return None
     symbol = exchange.upper() + code
 
-    func = ak.stock_balance_sheet_by_report_em
-    try:
-        df = retry_with_backoff(
-            lambda: func(symbol=symbol),
-            max_retries=1,
-            base_delay=AKSHARE_BASE_DELAY,
-        )
-    except Exception as exc:
-        logger.warning("资产负债表接口失败 %s: %s", symbol, exc)
-        return None
+    func = getattr(ak, "stock_balance_sheet_by_report_em", None)
+    df = None
+    if func is not None:
+        try:
+            df = retry_with_backoff(
+                lambda: func(symbol=symbol),
+                max_retries=1,
+                base_delay=AKSHARE_BASE_DELAY,
+            )
+        except Exception as exc:
+            logger.warning("资产负债表接口失败 %s: %s", symbol, exc)
+            df = None
 
-    if df is None or df.empty or "REPORT_DATE" not in df.columns:
-        return None
+    if df is not None and not df.empty and "REPORT_DATE" in df.columns:
+        work = df.copy()
+        work["_report"] = pd.to_datetime(work["REPORT_DATE"], errors="coerce")
+        work = work.dropna(subset=["_report"]).sort_values("_report", ascending=False)
 
-    work = df.copy()
-    work["_report"] = pd.to_datetime(work["REPORT_DATE"], errors="coerce")
-    work = work.dropna(subset=["_report"]).sort_values("_report", ascending=False)
-
-    for _, row in work.iterrows():
-        report_iso = _iso(row.get("REPORT_DATE"))
-        if not report_iso:
-            continue
-        notice = _iso(row.get("NOTICE_DATE"))
-        if notice:
-            if notice > cutoff_iso:
+        for _, row in work.iterrows():
+            report_iso = _iso(row.get("REPORT_DATE"))
+            if not report_iso:
                 continue
-        else:
-            available = report_available_date(report_iso)
-            if not available or available > cutoff_iso:
-                continue
+            notice = _iso(row.get("NOTICE_DATE"))
+            if notice:
+                if notice > cutoff_iso:
+                    continue
+            else:
+                available = report_available_date(report_iso)
+                if not available or available > cutoff_iso:
+                    continue
 
-        snapshot = {
-            "report_date": report_iso,
-            "goodwill": _as_float(row.get("GOODWILL")),
-            "equity": _first_float(row, ("TOTAL_EQUITY", "TOTAL_PARENT_EQUITY")),
-            "accounts_rece": _as_float(row.get("ACCOUNTS_RECE")),
-            "accounts_rece_yoy": _as_float(row.get("ACCOUNTS_RECE_YOY")),
-        }
-        return _cache_set(_SNAPSHOT_CACHE, key, snapshot)
+            snapshot = {
+                "report_date": report_iso,
+                "goodwill": _as_float(row.get("GOODWILL")),
+                "equity": _first_float(row, ("TOTAL_EQUITY", "TOTAL_PARENT_EQUITY")),
+                "accounts_rece": _as_float(row.get("ACCOUNTS_RECE")),
+                "accounts_rece_yoy": _as_float(row.get("ACCOUNTS_RECE_YOY")),
+            }
+            return _cache_set(_SNAPSHOT_CACHE, key, snapshot)
+
+    # 兜底：东方财富资产负债表接口失效时，回退到同花顺资产负债表
+    ths_func = getattr(ak, "stock_financial_debt_ths", None)
+    if ths_func is not None:
+        try:
+            ths_df = retry_with_backoff(
+                lambda: ths_func(symbol=code, indicator="按报告期"),
+                max_retries=1,
+                base_delay=AKSHARE_BASE_DELAY,
+            )
+            if ths_df is not None and not ths_df.empty and "报告期" in ths_df.columns:
+                work = ths_df.copy()
+                work["_report"] = pd.to_datetime(work["报告期"], errors="coerce")
+                work = work.dropna(subset=["_report"]).sort_values("_report", ascending=False)
+                for _, row in work.iterrows():
+                    report_iso = _iso(row.get("报告期"))
+                    available = report_available_date(report_iso) if report_iso else None
+                    if not available or available > cutoff_iso:
+                        continue
+                    snapshot = {
+                        "report_date": report_iso,
+                        "goodwill": _first_float(row, ("商誉",)),
+                        "equity": _first_float(row, ("所有者权益（或股东权益）合计", "归属于母公司所有者权益合计", "股东权益合计")),
+                        "accounts_rece": _first_float(row, ("应收账款", "应收票据及应收账款")),
+                        "accounts_rece_yoy": None,
+                    }
+                    return _cache_set(_SNAPSHOT_CACHE, key, snapshot)
+        except Exception as exc:
+            logger.debug("同花顺资产负债表兜底失败 %s: %s", code, exc)
 
     return None
 
@@ -1498,12 +1568,23 @@ def _fetch_pledge_snapshot(code, base_date):
     if cached is not _MISS:
         return cached
 
+    from .trade_calendar import is_cn_trading_day
+
     func = ak.stock_gpzy_pledge_ratio_em
     failures = 0
-    for offset in range(0, 7):
+    checked_trading_days = 0
+    for offset in range(0, 15):
+        if checked_trading_days >= 5:
+            break
         current = base_date - timedelta(days=offset)
         if current.weekday() >= 5:
             continue
+        try:
+            if not is_cn_trading_day(current.isoformat()):
+                continue
+        except Exception:
+            pass
+        checked_trading_days += 1
 
         date_key = ("pledge_table", current.isoformat())
         frame = _cache_get(_MARKET_CACHE, date_key, _MARKET_TTL)
@@ -1887,9 +1968,22 @@ def get_financial_red_flags(ticker, curr_date=None) -> dict:
         )
 
     score_map = {"ok": 0, "warn": 50, "danger": 100}
-    risk_score = int(
-        round(sum(score_map[check["level"]] for check in checks) / len(checks))
-    )
+    evaluated = [
+        check
+        for check in checks
+        if check.get("value") is not None
+        or check.get("message") != "数据不足，无法判断"
+    ]
+    missing_count = len(checks) - len(evaluated)
+    if evaluated:
+        risk_score = int(
+            round(
+                sum(score_map[check["level"]] for check in evaluated)
+                / len(evaluated)
+            )
+        )
+    else:
+        risk_score = 0
     if risk_score >= 70:
         level = "高风险"
     elif risk_score >= 30:
@@ -1916,6 +2010,8 @@ def get_financial_red_flags(ticker, curr_date=None) -> dict:
         "ticker": code,
         "as_of": cutoff.isoformat(),
         "checks": checks,
+        "evaluated_count": len(evaluated),
+        "missing_count": missing_count,
         "risk_score": risk_score,
         "level": level,
         "summary": summary,
@@ -2047,7 +2143,9 @@ def build_event_calendar(ticker, days=30, today=None) -> dict:
     disclosure_ok = False
     for label in _disclosure_period_candidates(base_date):
         try:
-            candidate = get_report_disclosure_calendar(code, period=label)
+            candidate = get_report_disclosure_calendar(
+                code, period=label, curr_date=base_date.isoformat()
+            )
         except Exception as exc:  # pragma: no cover - 防御性兜底
             warnings.append(f"财报披露：{label} 获取失败：{type(exc).__name__}")
             continue

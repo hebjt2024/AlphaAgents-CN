@@ -224,11 +224,31 @@ def create_risk_neutral(llm):
         #   保守："firm and analytical"（坚定、分析性）
         #   中性："objective and concise"（客观、简洁）← 更中立
         # ====================================================================
+        from tradingagents.agents.utils.agent_utils import (
+            build_instrument_context,
+        )
+
+        instrument_context = build_instrument_context(
+            state.get("company_of_interest", ""),
+            state.get("analysis_horizon", "medium"),
+        )
+        strategy_brief = str(state.get("strategy_report") or "")[:600]
+        market_brief = str(state.get("market_report") or "")[:500]
+        fundamentals_brief = str(state.get("fundamentals_report") or "")[:500]
+        news_brief = str(state.get("news_report") or "")[:500]
         prompt = f"""你是一名中性风险分析师。你的职责是对提议的交易给出平衡、数据驱动的评估。权衡激进方与保守方的论点，找到中间立场。
 
-认可双方各自合理的观点，并提出在风险与收益之间取得平衡的折中方案。针对最新论点展开讨论，并阐明各方在何处可能是对的或错的。
+认可双方各自合理的观点，并提出在风险与收益之间取得平衡的折中方案。若辩论历史非空，请针对最新论点展开讨论并阐明各方在何处对错；若为并行首轮评估，请独立基于事实材料给出中性评估。
 
-要保持客观、简洁，用相关数据支撑你的结论。
+严格遵守 A 股交易制度（T+1、涨跌停、不可做空、整手交易），严禁编造数据，用下方真实材料支撑结论。
+
+{instrument_context}
+
+客观事实锚点（策略/行情/基本面/新闻摘要）：
+- 策略与波动参考：{strategy_brief or '无'}
+- 市场技术面：{market_brief or '无'}
+- 基本面：{fundamentals_brief or '无'}
+- 新闻公告：{news_brief or '无'}
 
 交易员提议的计划：
 {trader_plan}

@@ -8,6 +8,7 @@ from typing import Annotated
 
 from langchain_core.tools import tool
 
+from tradingagents.agents.utils.prompt_guard import wrap_untrusted
 from tradingagents.dataflows.interface import route_to_vendor
 
 
@@ -93,8 +94,9 @@ def get_dragon_tiger(
         str: 该股票最近龙虎榜记录与净买额汇总
     """
     try:
-        return route_to_vendor(
-            "get_dragon_tiger", ticker, curr_date, look_back_days
+        return wrap_untrusted(
+            route_to_vendor("get_dragon_tiger", ticker, curr_date, look_back_days),
+            "dragon_tiger",
         )
     except Exception as exc:
         return f"龙虎榜数据暂时不可用（{type(exc).__name__}: {exc}）"

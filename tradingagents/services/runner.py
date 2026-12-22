@@ -179,6 +179,45 @@ def run_analysis(
     if blocked:
         position_advice = None
 
+    # 组合级风控与 A 股可交易性检查：即使账户尚未持有该标的，新开仓买入也必须受
+    # 单票上限 / 行业上限 / 总仓位上限 / 回撤熔断与涨跌停约束，避免 10×20%=200% 失控。
+    portfolio_risk_check: dict[str, Any] | None = None
+    if not blocked and decision in ("BUY", "OVERWEIGHT"):
+        try:
+            from tradingagents.dataflows.ashare_rules import price_limit_pct
+            from tradingagents.services.portfolio import evaluate_plan
+
+            portfolio_risk_check = evaluate_plan(
+                account,
+                ticker=ticker,
+                decision_plan=decision_plan,
+                owner=owner,
+            )
+            capped_pct = portfolio_risk_check.get("position_pct")
+            if isinstance(capped_pct, (int, float)) and capped_pct < float(
+                decision_plan.get("position_pct") or 0
+            ):
+                decision_plan = dict(decision_plan)
+                decision_plan["position_pct"] = round(float(capped_pct), 4)
+                reasons = list(decision_plan.get("reasons") or [])
+                reasons.append(
+                    f"组合风控约束：仓位调整为 {float(capped_pct) * 100:.1f}%"
+                )
+                decision_plan["reasons"] = reasons
+            # 检查是否处于一字涨停/跌停边缘
+            entry_p = float(decision_plan.get("entry") or 0)
+            prev_p = float(decision_plan.get("prev_close") or 0)
+            if entry_p > 0 and prev_p > 0:
+                lim = price_limit_pct(ticker)
+                chg = entry_p / prev_p - 1.0
+                if chg >= lim - 0.005:
+                    decision_plan = dict(decision_plan)
+                    reasons = list(decision_plan.get("reasons") or [])
+                    reasons.append("⚠ 标的处于涨停附近，次日存在封板买不进或追高风险")
+                    decision_plan["reasons"] = reasons
+        except Exception:
+            portfolio_risk_check = None
+
     # 人话层：定时任务的接收者多半不是专业读者，
     # 通知里必须先给"结论 + 该做什么"，而不是一整篇行话报告。
     plain_summary = build_plain_summary(

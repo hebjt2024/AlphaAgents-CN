@@ -277,7 +277,10 @@ def _compact_tool_output(name: str, content: object, limit: int = 6000) -> str:
                 + f"\n（原始共 {len(rows)} 行，此处仅保留最近 {len(kept)} 行）"
             )
     if len(text) > limit:
+        has_untrusted = "<untrusted_data" in text[:limit]
         text = text[:limit] + f"\n（已截断，原文 {len(text)} 字）"
+        if has_untrusted and "</untrusted_data>" not in text:
+            text += "\n</untrusted_data>"
     return text
 
 
@@ -361,13 +364,17 @@ def _prefetch_specs(
     analyst_type: str, ticker: str, trade_date: str
 ) -> list[tuple[str, dict]]:
     """定义 social/news 的核心数据包（按优先级排列）。"""
+    from tradingagents.timeutil import today_cn
+
+    today = today_cn()
     try:
         end = date.fromisoformat(str(trade_date)[:10])
     except (TypeError, ValueError):
-        end = date.today()
+        end = today
     start = (end - timedelta(days=30)).isoformat()
     end_text = end.isoformat()
     has_tavily = bool(os.getenv("TAVILY_API_KEY"))
+    is_historical = end < today
 
     if analyst_type == "social":
         specs: list[tuple[str, dict]] = [
@@ -384,7 +391,8 @@ def _prefetch_specs(
                 },
             ),
         ]
-        if has_tavily:
+        # 历史分析跳过实时 search_web 预取，避免将未来网页结果注入历史时点
+        if has_tavily and not is_historical:
             specs.append(
                 (
                     "search_web",
@@ -392,6 +400,7 @@ def _prefetch_specs(
                         "query": f"{ticker} 股票 舆情 讨论 情绪",
                         "max_results": 5,
                         "days": 7,
+                        "curr_date": end_text,
                     },
                 )
             )
@@ -438,9 +447,12 @@ def _prefetch_specs(
     return []
 
 
-def _call_prefetch_tool(tool, args: dict) -> str:
+def _call_prefetch_tool(tool, args: dict, name: str = "") -> str:
     output = tool.invoke(args)
-    return output if isinstance(output, str) else str(output)
+    text = output if isinstance(output, str) else str(output)
+    tool_name = name or getattr(tool, "name", "") or "prefetch"
+    record_tool_call(tool_name, args or {}, text)
+    return text
 
 
 def _submit_with_context(executor, fn, *args):
@@ -451,7 +463,10 @@ def _submit_with_context(executor, fn, *args):
 def _compact_prefetch(text: object, limit: int = 6000) -> str:
     value = str(text or "").strip()
     if len(value) > limit:
+        has_untrusted = "<untrusted_data" in value[:limit]
         value = value[:limit] + f"\n（已截断，原文 {len(value)} 字）"
+        if has_untrusted and "</untrusted_data>" not in value:
+            value += "\n</untrusted_data>"
     return value
 
 
@@ -478,7 +493,9 @@ def _prefetch_analyst_material(analyst_type: str, state: dict, tool_node) -> str
             if tool is None:
                 results[name] = f"（工具 {name} 不可用）"
                 continue
-            futures[_submit_with_context(executor, _call_prefetch_tool, tool, args)] = name
+            futures[
+                _submit_with_context(executor, _call_prefetch_tool, tool, args, name)
+            ] = name
         try:
             for future in as_completed(futures, timeout=120):
                 name = futures[future]

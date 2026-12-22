@@ -347,7 +347,7 @@ class JobQueue:
         while True:
             job_id: str | None = None
             with self._cond:
-                while not self._pending and not self._stopping:
+                if not self._pending and not self._stopping:
                     self._cond.wait(self.poll_interval)
                 if self._pending:
                     job_id = self._pending.popleft()
@@ -363,19 +363,29 @@ class JobQueue:
                     job["job_id"],
                     job.get("meta") or {},
                     job.get("kind") or "analysis",
+                    False,
                 )
 
-            # 数据库兜底：其它进程提交的任务 / 启动前的遗留任务
+            # 数据库兜底：其它进程提交的任务 / 启动前的遗留任务。
+            # claim_next_job 已经在数据库里将状态从 queued 原子更新为 running，
+            # 必须返回 already_claimed=True，避免 _worker_loop 再次 claim_job 恒失败丢单。
             try:
                 claimed = claim_next_job(scope=self.scope)
             except Exception:  # pragma: no cover
                 logger.exception("认领任务失败")
                 claimed = None
             if claimed:
+                c_meta = claimed.get("meta") or {}
+                c_kind = (
+                    (c_meta.get("kind") if isinstance(c_meta, dict) else None)
+                    or claimed.get("kind")
+                    or "analysis"
+                )
                 return (
                     claimed["job_id"],
-                    claimed.get("meta") or {},
-                    claimed.get("kind") or "analysis",
+                    c_meta,
+                    c_kind,
+                    True,
                 )
             if self._stopping:
                 return None
@@ -393,9 +403,9 @@ class JobQueue:
             item = self._next_job()
             if item is None:
                 return
-            job_id, meta, kind = item
+            job_id, meta, kind, already_claimed = item
             try:
-                if not claim_job(job_id):
+                if not already_claimed and not claim_job(job_id):
                     if is_cancel_requested(job_id):
                         mark_job_cancelled(job_id, "任务在认领前被取消")
                     continue

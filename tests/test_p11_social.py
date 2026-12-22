@@ -225,7 +225,7 @@ class SocialToolTests(unittest.TestCase):
             "warnings": [],
         }
         with patch(
-            "tradingagents.agents.utils.social_sentiment_tools.get_social_sentiment",
+            "tradingagents.agents.utils.social_sentiment_tools._get_social_sentiment",
             return_value=canned,
         ):
             text = tool.invoke({"ticker": "600519", "name": "贵州茅台"})

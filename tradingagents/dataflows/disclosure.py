@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import threading
 import time
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -26,6 +28,7 @@ from typing import Any
 import pandas as pd
 
 from . import akshare_adapter as adapter
+from . import vendor_health
 from .ashare_rules import (
     exchange_of,
     is_a_share_code,
@@ -35,10 +38,13 @@ from .ashare_rules import (
 
 logger = logging.getLogger(__name__)
 
-ANNOUNCEMENT_TTL = 3600.0
+ANNOUNCEMENT_TTL = 1800.0
 RESEARCH_TTL = 6 * 3600.0
 SHAREHOLDER_TTL = 6 * 3600.0
-_CACHE: dict[str, tuple[float, Any]] = {}
+NEGATIVE_CACHE_TTL = 60.0
+_CACHE_MAX_SIZE = 512
+_CACHE: dict[str, tuple[float, float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
 
 #: 关键词 → (分类, 影响方向, 权重)
 _KEYWORDS: list[tuple[str, str, str, int]] = [
@@ -78,22 +84,39 @@ _IMPACT_LABELS = {"positive": "利好", "negative": "利空", "neutral": "中性
 
 
 def clear_disclosure_cache() -> None:
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _cache_get(key: str, ttl: float) -> Any:
-    item = _CACHE.get(key)
-    if item is None:
-        return None
-    timestamp, value = item
-    if time.time() - timestamp > ttl:
-        _CACHE.pop(key, None)
-        return None
-    return value
+    now = time.time()
+    with _CACHE_LOCK:
+        item = _CACHE.get(key)
+        if item is None:
+            return None
+        timestamp, custom_ttl, value = item
+        effective_ttl = min(ttl, custom_ttl) if custom_ttl > 0 else ttl
+        if now - timestamp > effective_ttl:
+            _CACHE.pop(key, None)
+            return None
+        return value
 
 
-def _cache_set(key: str, value: Any) -> Any:
-    _CACHE[key] = (time.time(), value)
+def _cache_set(key: str, value: Any, ttl: float | None = None) -> Any:
+    now = time.time()
+    is_failure = isinstance(value, dict) and value.get("success") is False
+    effective_ttl = (
+        NEGATIVE_CACHE_TTL if (is_failure and ttl is None) else (ttl or 0.0)
+    )
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX_SIZE:
+            # 清理最旧的一半条目，防止内存无界增长
+            oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[
+                : _CACHE_MAX_SIZE // 2
+            ]
+            for old_key, _ in oldest:
+                _CACHE.pop(old_key, None)
+        _CACHE[key] = (now, effective_ttl, value)
     return value
 
 
@@ -149,13 +172,37 @@ def _invalid(ticker: str, message: str) -> dict[str, Any]:
     }
 
 
+#: 反转/澄清/否定前缀：如"终止减持""不存在退市风险""撤销退市风险警示""不涉及诉讼"
+_NEGATION_RE = re.compile(
+    r"(终止|取消|撤销|不再|不涉及|不存在|无|未发生|未涉及|解除|免除|不构成|澄清|并非)"
+)
+
+
 def classify_announcement(title: str, announcement_type: str = "") -> dict[str, Any]:
-    """按标题/公告类型判断利好利空、影响级别与主题分类。"""
+    """按标题/公告类型判断利好利空、影响级别与主题分类（支持否定语义反转）。"""
     text = f"{announcement_type} {title}"
     hits: list[tuple[str, str, int]] = []
     for keyword, category, impact, weight in _KEYWORDS:
-        if keyword in text:
-            hits.append((category, impact, weight))
+        idx = text.find(keyword)
+        if idx < 0:
+            continue
+        # "终止减持" 等复合场景：避免同时把"终止"当利空又把"减持"当利空
+        if keyword == "终止" and any(
+            neg in text[idx : idx + 12] for neg in ("减持", "质押", "诉讼", "退市", "违规")
+        ):
+            continue
+        prefix = text[max(0, idx - 6) : idx]
+        effective_impact = impact
+        effective_weight = weight
+        if _NEGATION_RE.search(prefix):
+            if impact == "negative":
+                # "终止减持""不存在退市风险""解除质押" 转为正向/中性缓释
+                effective_impact = "positive" if keyword in ("减持", "质押", "冻结", "退市") else "neutral"
+                effective_weight = max(1, weight - 1)
+            elif impact == "positive":
+                # "终止回购""取消增持" 转为负面
+                effective_impact = "negative"
+        hits.append((category, effective_impact, effective_weight))
     positive = sum(weight for _, impact, weight in hits if impact == "positive")
     negative = sum(weight for _, impact, weight in hits if impact == "negative")
     if positive > negative:
@@ -196,6 +243,11 @@ def get_announcements(
     if cached is not None:
         return cached
 
+    if not vendor_health.is_available("akshare", "get_announcements"):
+        result = _invalid(code, "公告数据源处于限流冷却期，暂跳过请求")
+        result["as_of"] = cutoff.isoformat()
+        return result
+
     try:
         adapter._require_akshare()
         try:
@@ -216,11 +268,18 @@ def get_announcements(
             max_retries=2,
             base_delay=1.5,
         )
+        vendor_health.mark_success("akshare", "get_announcements")
+    except adapter.AkShareRateLimitError as exc:
+        vendor_health.mark_failure("akshare", "get_announcements", "rate_limited")
+        logger.warning("公告获取触发限流 %s: %s", code, exc)
+        result = _invalid(code, f"公告获取触发限流：{exc}")
+        result["as_of"] = cutoff.isoformat()
+        return _cache_set(key, result, ttl=NEGATIVE_CACHE_TTL)
     except Exception as exc:
         logger.warning("公告获取失败 %s: %s", code, exc)
         result = _invalid(code, f"公告获取失败：{type(exc).__name__}: {exc}")
         result["as_of"] = cutoff.isoformat()
-        return _cache_set(key, result)
+        return _cache_set(key, result, ttl=NEGATIVE_CACHE_TTL)
 
     items: list[dict[str, Any]] = []
     if frame is not None and not frame.empty:
@@ -343,11 +402,13 @@ def get_research_consensus(
     frame = frame.copy()
     frame["date"] = pd.to_datetime(frame["日期"], errors="coerce")
     frame = frame.dropna(subset=["date"])
-    frame = frame[frame["date"].dt.date <= cutoff]
+    frame = frame[frame["date"].dt.date <= cutoff].sort_values(
+        "date", ascending=False
+    )
     recent = frame[frame["date"].dt.date >= cutoff - timedelta(days=days)]
     if recent.empty:
         recent = frame.head(limit)
-    recent = recent.sort_values("date", ascending=False).head(limit)
+    recent = recent.head(limit)
 
     ratings: dict[str, int] = {}
     for value in recent.get("东财评级", pd.Series(dtype=str)):
@@ -370,9 +431,9 @@ def get_research_consensus(
         consensus = "偏空"
 
     forecasts: dict[str, dict[str, Any]] = {}
-    for year, columns in _forecast_columns(frame).items():
-        eps_series = pd.to_numeric(frame[columns["eps"]], errors="coerce") if "eps" in columns else pd.Series(dtype=float)
-        pe_series = pd.to_numeric(frame[columns["pe"]], errors="coerce") if "pe" in columns else pd.Series(dtype=float)
+    for year, columns in _forecast_columns(recent).items():
+        eps_series = pd.to_numeric(recent[columns["eps"]], errors="coerce") if "eps" in columns else pd.Series(dtype=float)
+        pe_series = pd.to_numeric(recent[columns["pe"]], errors="coerce") if "pe" in columns else pd.Series(dtype=float)
         forecasts[year] = {
             "eps": round(float(eps_series.mean()), 2) if eps_series.notna().any() else None,
             "pe": round(float(pe_series.mean()), 2) if pe_series.notna().any() else None,
@@ -491,9 +552,11 @@ def get_shareholder_changes(
             )
             frame = frame.dropna(subset=["截止日"])
             if frame["公告日"].notna().any():
-                frame = frame[
-                    frame["公告日"].dt.date.fillna(cutoff) <= cutoff
-                ]
+                # 缺少公告日的行按截止日+15天保守估披露日，不再用 cutoff 放行未来数据
+                effective_notice = frame["公告日"].fillna(
+                    frame["截止日"] + pd.Timedelta(days=15)
+                )
+                frame = frame[effective_notice.dt.date <= cutoff]
             frame = frame[frame["截止日"].dt.date <= cutoff]
             frame = frame.sort_values("截止日", ascending=False).head(limit)
             for _, row in frame.iterrows():

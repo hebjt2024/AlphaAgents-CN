@@ -28,7 +28,24 @@ from typing import Annotated
 
 from langchain_core.tools import tool
 
+from tradingagents.agents.utils.prompt_guard import wrap_untrusted
+
 logger = logging.getLogger(__name__)
+
+
+def _resolve_curr_date(curr_date: str | None) -> str | None:
+    """优先使用显式 curr_date；未传时尝试读取当前分析上下文的交易日（防 PIT 泄漏）。"""
+    if curr_date and str(curr_date).strip():
+        return str(curr_date).strip()[:10]
+    try:
+        from tradingagents.runtime import get_current_trade_date
+
+        ctx_date = get_current_trade_date()
+        if ctx_date:
+            return str(ctx_date).strip()[:10]
+    except Exception:
+        pass
+    return None
 
 
 def _render(result: dict, *, title: str, max_items: int = 8) -> str:
@@ -170,11 +187,16 @@ def get_earnings_forecast(
     from tradingagents.dataflows import ashare_events
 
     try:
-        result = ashare_events.get_earnings_forecast(ticker, curr_date=curr_date)
+        result = ashare_events.get_earnings_forecast(
+            ticker, curr_date=_resolve_curr_date(curr_date)
+        )
     except Exception as exc:
         logger.warning("业绩预告查询失败: %s", exc)
         return f"业绩预告数据暂时不可用（{type(exc).__name__}: {exc}）"
-    return _render(result, title=f"{ticker} 业绩预告 / 快报")
+    return wrap_untrusted(
+        _render(result, title=f"{ticker} 业绩预告 / 快报"),
+        "earnings_forecast",
+    )
 
 
 @tool
@@ -200,18 +222,22 @@ def get_financial_red_flags(
 
     try:
         result = ashare_events.get_financial_red_flags(
-            ticker, curr_date=curr_date
+            ticker, curr_date=_resolve_curr_date(curr_date)
         )
     except Exception as exc:
         logger.warning("财务排雷查询失败: %s", exc)
         return f"财务排雷数据暂时不可用（{type(exc).__name__}: {exc}）"
-    return _render(result, title=f"{ticker} 财务风险排查")
+    return wrap_untrusted(
+        _render(result, title=f"{ticker} 财务风险排查"),
+        "financial_red_flags",
+    )
 
 
 @tool
 def get_lockup_expiry(
     ticker: Annotated[str, "A 股股票代码"],
     months: Annotated[int, "向后查看的月数，默认 6"] = 6,
+    curr_date: Annotated[str, "当前分析日期 yyyy-mm-dd"] = None,
 ) -> str:
     """查询个股的限售股解禁安排。
 
@@ -228,17 +254,20 @@ def get_lockup_expiry(
     from tradingagents.dataflows import ashare_events
 
     try:
-        result = ashare_events.get_lockup_expiry(ticker, months=months)
+        result = ashare_events.get_lockup_expiry(
+            ticker, months=months, today=_resolve_curr_date(curr_date)
+        )
     except Exception as exc:
         logger.warning("限售解禁查询失败: %s", exc)
         return f"限售解禁数据暂时不可用（{type(exc).__name__}: {exc}）"
-    return _render(result, title=f"{ticker} 限售解禁")
+    return wrap_untrusted(_render(result, title=f"{ticker} 限售解禁"), "lockup_expiry")
 
 
 @tool
 def get_event_calendar(
     ticker: Annotated[str, "A 股股票代码"],
     days: Annotated[int, "向后查看的天数，默认 30"] = 30,
+    curr_date: Annotated[str, "当前分析日期 yyyy-mm-dd"] = None,
 ) -> str:
     """查询个股未来一段时间的事件日历。
 
@@ -252,11 +281,16 @@ def get_event_calendar(
     from tradingagents.dataflows import ashare_events
 
     try:
-        result = ashare_events.build_event_calendar(ticker, days=days)
+        result = ashare_events.build_event_calendar(
+            ticker, days=days, today=_resolve_curr_date(curr_date)
+        )
     except Exception as exc:
         logger.warning("事件日历查询失败: %s", exc)
         return f"事件日历数据暂时不可用（{type(exc).__name__}: {exc}）"
-    return _render(result, title=f"{ticker} 未来事件日历")
+    return wrap_untrusted(
+        _render(result, title=f"{ticker} 未来事件日历"),
+        "event_calendar",
+    )
 
 
 #: 供分析师按需组合的工具集合。

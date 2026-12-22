@@ -108,7 +108,40 @@ def save_memory(
     """
     _init_memories()
     now = datetime.now().isoformat(timespec="seconds")
+    meta_dict = meta or {}
+    meta_json = json.dumps(meta_dict, ensure_ascii=False)
+    source = str(meta_dict.get("source") or "")
     with _connect() as conn:
+        # 评估回写按 (role, ticker, trade_date, source) 去重更新，防止每日定时评估
+        # 反复 INSERT 相同记录挤占 200 条 BM25 记忆窗口。
+        if source == "evaluation" and ticker and trade_date:
+            existing = conn.execute(
+                """
+                SELECT id FROM agent_memories
+                WHERE role = ? AND ticker = ? AND trade_date = ?
+                  AND meta_json LIKE '%"source": "evaluation"%'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (str(role), str(ticker), str(trade_date)),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE agent_memories
+                    SET situation = ?, recommendation = ?, similarity = ?,
+                        meta_json = ?, created_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(situation),
+                        str(recommendation),
+                        float(similarity or 0.0),
+                        meta_json,
+                        now,
+                        int(existing["id"]),
+                    ),
+                )
+                return int(existing["id"])
         cursor = conn.execute(
             """
             INSERT INTO agent_memories
@@ -123,7 +156,7 @@ def save_memory(
                 ticker,
                 trade_date,
                 float(similarity or 0.0),
-                json.dumps(meta or {}, ensure_ascii=False),
+                meta_json,
                 now,
             ),
         )

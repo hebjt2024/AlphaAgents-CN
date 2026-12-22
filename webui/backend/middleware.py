@@ -331,6 +331,75 @@ class MetricsRegistry:
         lines.append(
             f"process_uptime_seconds {time.time() - self._started_at:.3f}"
         )
+
+        # ---- 数据源熔断 / 消息新鲜度 / 通知死信业务指标（P2 可观测性）----
+        try:
+            from tradingagents.dataflows import vendor_health
+
+            vh = vendor_health.stats()
+            lines.append(
+                "# HELP alphaagents_vendor_breakers_active Active method-level vendor circuit breakers."
+            )
+            lines.append("# TYPE alphaagents_vendor_breakers_active gauge")
+            lines.append(
+                f"alphaagents_vendor_breakers_active {int(vh.get('active_breakers') or 0)}"
+            )
+            lines.append(
+                "# HELP alphaagents_vendor_domain_breakers_active Active domain-level vendor circuit breakers."
+            )
+            lines.append("# TYPE alphaagents_vendor_domain_breakers_active gauge")
+            lines.append(
+                f"alphaagents_vendor_domain_breakers_active {int(vh.get('active_domain_breakers') or 0)}"
+            )
+            lines.append(
+                "# HELP alphaagents_vendor_events_total Cumulative data vendor health events."
+            )
+            lines.append("# TYPE alphaagents_vendor_events_total counter")
+            for reason, cnt in (vh.get("totals") or {}).items():
+                lines.append(
+                    f'alphaagents_vendor_events_total{{reason="{reason}"}} {int(cnt)}'
+                )
+        except Exception:
+            pass
+
+        try:
+            from tradingagents.services.news_aggregator import get_news_freshness
+
+            nf = get_news_freshness()
+            lines.append(
+                "# HELP alphaagents_news_events_total Total persisted news and announcement events."
+            )
+            lines.append("# TYPE alphaagents_news_events_total gauge")
+            lines.append(f"alphaagents_news_events_total {int(nf.get('total') or 0)}")
+            lines.append(
+                "# HELP alphaagents_news_unread_total Unread persisted news events."
+            )
+            lines.append("# TYPE alphaagents_news_unread_total gauge")
+            lines.append(f"alphaagents_news_unread_total {int(nf.get('unread') or 0)}")
+            if nf.get("fetch_lag_seconds") is not None:
+                lines.append(
+                    "# HELP alphaagents_news_fetch_lag_seconds Seconds since last news ingestion."
+                )
+                lines.append("# TYPE alphaagents_news_fetch_lag_seconds gauge")
+                lines.append(
+                    f"alphaagents_news_fetch_lag_seconds {float(nf['fetch_lag_seconds']):.1f}"
+                )
+        except Exception:
+            pass
+
+        try:
+            from tradingagents.notify import get_dead_letters
+
+            lines.append(
+                "# HELP alphaagents_notify_dead_letters_total Recent failed notification deliveries."
+            )
+            lines.append("# TYPE alphaagents_notify_dead_letters_total gauge")
+            lines.append(
+                f"alphaagents_notify_dead_letters_total {len(get_dead_letters())}"
+            )
+        except Exception:
+            pass
+
         return "\n".join(lines) + "\n"
 
 

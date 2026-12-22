@@ -19,7 +19,6 @@ from datetime import date, datetime
 from typing import Any
 
 from tradingagents.storage import (
-    add_transaction,
     create_account,
     get_account,
     list_portfolio_snapshots,
@@ -27,7 +26,6 @@ from tradingagents.storage import (
     list_transactions,
     save_portfolio_snapshot,
     update_position_prices,
-    upsert_position,
 )
 from tradingagents.timeutil import today_cn
 
@@ -172,41 +170,19 @@ def record_fill(
     side = side.upper()
 
     realized_pnl = 0.0
+    pos_name = position.name if position else ""
+    pos_sector = sector or (position.sector if position else "")
+    eff_stop = stop_loss if stop_loss is not None else (position.stop_loss if position else None)
+    eff_take = take_profit if take_profit is not None else (position.take_profit if position else None)
     if side == "BUY":
         cash -= abs(quantity) * price + fee
         if position and position.quantity > 0:
             total_cost = position.avg_cost * position.quantity + abs(quantity) * price
             new_quantity = position.quantity + abs(quantity)
-            position.avg_cost = total_cost / new_quantity if new_quantity else price
-            position.quantity = new_quantity
+            new_avg_cost = total_cost / new_quantity if new_quantity else price
         else:
-            position = None
-        if position is None:
-            upsert_position(
-                name,
-                ticker,
-                quantity=abs(quantity),
-                avg_cost=price,
-                last_price=price,
-                name=position.name if position else "",
-                sector=sector,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-            )
-        else:
-            upsert_position(
-                name,
-                ticker,
-                quantity=position.quantity,
-                avg_cost=position.avg_cost,
-                last_price=price,
-                name=position.name,
-                sector=sector,
-                stop_loss=stop_loss if stop_loss is not None else position.stop_loss,
-                take_profit=(
-                    take_profit if take_profit is not None else position.take_profit
-                ),
-            )
+            new_quantity = abs(quantity)
+            new_avg_cost = price
     else:
         sold = abs(quantity)
         if position is None or position.quantity <= 0:
@@ -215,45 +191,28 @@ def record_fill(
             raise ValueError(
                 f"卖出数量 {sold:g} 超过持仓 {position.quantity:g}"
             )
-        if position and position.quantity > 0:
-            realized_pnl = (price - position.avg_cost) * sold
-            cash += sold * price - fee
-            position.quantity = max(0.0, position.quantity - sold)
-            if position.quantity <= 0:
-                from tradingagents.storage import delete_position
+        realized_pnl = (price - position.avg_cost) * sold
+        cash += sold * price - fee
+        new_quantity = max(0.0, position.quantity - sold)
+        new_avg_cost = position.avg_cost
 
-                delete_position(name, ticker)
-            else:
-                upsert_position(
-                    name,
-                    ticker,
-                    quantity=position.quantity,
-                    avg_cost=position.avg_cost,
-                    last_price=price,
-                    name=position.name,
-                    sector=sector or position.sector,
-                    stop_loss=stop_loss if stop_loss is not None else position.stop_loss,
-                    take_profit=(
-                        take_profit
-                        if take_profit is not None
-                        else position.take_profit
-                    ),
-                )
-        else:
-            cash += sold * price - fee
+    from tradingagents.storage.portfolio_store import apply_fill_atomic
 
-    from tradingagents.storage import update_account_cash
-
-    update_account_cash(name, cash)
-
-    transaction = add_transaction(
+    transaction = apply_fill_atomic(
         name,
-        ticker,
-        side,
-        abs(quantity),
-        price,
+        ticker=ticker,
+        side=side,
+        quantity=abs(quantity),
+        price=price,
         fee=fee,
         realized_pnl=realized_pnl,
+        new_cash=cash,
+        new_quantity=new_quantity,
+        new_avg_cost=new_avg_cost,
+        name=pos_name,
+        sector=pos_sector,
+        stop_loss=eff_stop,
+        take_profit=eff_take,
         note=note,
         trade_date=trade_date,
     )
@@ -261,7 +220,7 @@ def record_fill(
         "transaction": transaction,
         "cash": round(cash, 2),
         "realized_pnl": round(realized_pnl, 2),
-        "sector": sector,
+        "sector": pos_sector,
     }
 
 

@@ -51,6 +51,15 @@ from .memory_store import (
     load_all_memories,
     save_memory,
 )
+from .news_store import (
+    compute_dedup_hash,
+    list_news_events,
+    mark_all_news_read,
+    mark_news_read,
+    news_stats,
+    purge_old_news,
+    upsert_news_events,
+)
 from .paper_store import (
     delete_paper_state,
     get_paper_owner,
@@ -202,4 +211,11 @@ __all__ = [
     "list_social_snapshots",
     "get_latest_social_snapshot",
     "social_baseline",
+    "compute_dedup_hash",
+    "upsert_news_events",
+    "list_news_events",
+    "mark_news_read",
+    "mark_all_news_read",
+    "news_stats",
+    "purge_old_news",
 ]

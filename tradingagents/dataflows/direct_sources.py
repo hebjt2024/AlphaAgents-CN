@@ -84,10 +84,14 @@ def _is_rate_limit_error(message: str) -> bool:
     return any(hint in lowered for hint in _RATE_LIMIT_HINTS)
 
 
+_SESSION = requests.Session()
+_SESSION.headers.update({"User-Agent": _UA})
+
+
 def _get(url: str, params: dict[str, Any] | None = None) -> requests.Response:
-    """发一次 GET（短超时 + 浏览器 UA），失败抛 DirectSourceError。"""
+    """发一次 GET（连接池复用 + 短超时 + 浏览器 UA），失败抛 DirectSourceError。"""
     try:
-        response = requests.get(
+        response = _SESSION.get(
             url,
             params=params,
             timeout=TIMEOUT,
@@ -222,8 +226,10 @@ def get_em_capital_flow(
         except (TypeError, ValueError):
             continue
 
+    from tradingagents.timeutil import now_cn
+
     header = f"# Capital Flow data for {code} (A-share main capital flow)\n"
-    header += f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    header += f"# Data retrieved on: {now_cn().strftime('%Y-%m-%d %H:%M:%S')}\n"
     header += "# 数据源: 东方财富 push2his 直连（AkShare 之外的备用通道）\n"
     if net_values:
         header += f"# 最近{len(net_values)}个交易日主力净流入合计: {_format_amount(sum(net_values))}\n"
@@ -334,18 +340,37 @@ def get_em_dragon_tiger(
         summary.append(f"区间龙虎榜净买额合计: {_format_amount(net_total)}")
 
     header = f"# Dragon-Tiger (LHB) data for {code}\n"
-    header += f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    header += f"# Data retrieved on: {now_cn().strftime('%Y-%m-%d %H:%M:%S')}\n"
     header += "# 数据源: 东方财富 datacenter-web 直连（AkShare 之外的备用通道）\n"
     if summary:
         header += "# " + "\n# ".join(summary) + "\n"
     header += "# 金额单位: 元。正值=净买入，负值=净卖出。\n\n"
+
+    # 防未来函数：当上榜日距分析日不足对应交易日窗口时，屏蔽上榜后 1/5/10 日涨跌幅。
+    post_days_map = {
+        "D1_CLOSE_ADJCHRATE": 2,
+        "D5_CLOSE_ADJCHRATE": 8,
+        "D10_CLOSE_ADJCHRATE": 16,
+    }
+    cutoff_date = end_dt.date()
+
+    def _safe_lhb_cell(row_dict: dict[str, Any], key: str) -> str:
+        if key in post_days_map:
+            trade_raw = str(row_dict.get("TRADE_DATE") or "")[:10]
+            try:
+                trade_d = datetime.strptime(trade_raw, "%Y-%m-%d").date()
+                if (cutoff_date - trade_d).days < post_days_map[key]:
+                    return ""
+            except ValueError:
+                return ""
+        return _lhb_cell(row_dict.get(key), key)
 
     columns = list(_LHB_COLUMNS.values())
     body = [",".join(columns)]
     for row in rows:
         body.append(
             ",".join(
-                _lhb_cell(row.get(key), key) for key in _LHB_COLUMNS
+                _safe_lhb_cell(row, key) for key in _LHB_COLUMNS
             )
         )
     return header + "\n".join(body) + "\n"
@@ -388,6 +413,9 @@ _TENCENT_FIELDS = {
     44: "float_market_cap",  # 流通市值（亿元）
     45: "market_cap",     # 总市值（亿元）
     46: "pb",
+    47: "limit_up_price",  # 涨停价
+    48: "limit_down_price",  # 跌停价
+    49: "volume_ratio",   # 量比
 }
 
 #: 腾讯字段量纲 → 元/手。不换算会与东财快照（元）混用：成交额类告警
@@ -425,13 +453,13 @@ def get_tencent_quotes(tickers: list[str] | tuple[str, ...]) -> dict[str, dict[s
         batch = codes[start : start + 50]
         url = _TENCENT_QUOTE + ",".join(_tencent_symbol(code) for code in batch)
         try:
-            response = requests.get(
+            response = _SESSION.get(
                 url, timeout=TIMEOUT, headers={"User-Agent": _UA}
             )
             response.encoding = "gbk"
             response.raise_for_status()
         except Exception as exc:  # noqa: BLE001
-            logger.debug("腾讯行情获取失败: %s", exc)
+            logger.warning("腾讯行情批量获取失败（%d 只）: %s", len(batch), exc)
             continue
         for line in response.text.splitlines():
             parsed = _parse_tencent_line(line)
@@ -466,9 +494,11 @@ def _parse_tencent_line(line: str) -> dict[str, Any] | None:
         except ValueError:
             return raw
 
+    from tradingagents.timeutil import now_cn
+
     quote: dict[str, Any] = {
         "ticker": code,
-        "as_of": datetime.now().isoformat(timespec="seconds"),
+        "as_of": now_cn().replace(tzinfo=None).isoformat(timespec="seconds"),
         "source": "tencent",
     }
     for index, key in _TENCENT_FIELDS.items():

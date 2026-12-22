@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from .report_store import _connect
+from .schema import once_per_db
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+@once_per_db
 def init_audit_db() -> None:
     """创建 ``audit_logs`` 表与索引（idempotent）。"""
     with _connect() as conn:

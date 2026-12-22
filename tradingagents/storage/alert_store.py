@@ -73,6 +73,16 @@ def _init_alerts() -> None:
             ON alert_events(ticker, rule_type, triggered_at DESC)
             """
         )
+        # 多用户隔离迁移：为已有 alert_rules / alert_events 补齐 owner 列
+        for table in ("alert_rules", "alert_events"):
+            cols = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "owner" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN owner TEXT NOT NULL DEFAULT ''"
+                )
 
 
 def _now() -> str:
@@ -101,6 +111,7 @@ def add_alert_rule(
     cooldown_minutes: int = 30,
     note: str = "",
     enabled: bool = True,
+    owner: str = "",
 ) -> dict[str, Any]:
     _init_alerts()
     code = str(ticker or "").strip()
@@ -112,13 +123,14 @@ def add_alert_rule(
             """
             INSERT INTO alert_rules
                 (ticker, name, rule_type, threshold, cooldown_minutes,
-                 enabled, note, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 enabled, note, owner, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(ticker, rule_type, threshold) DO UPDATE SET
                 name = excluded.name,
                 cooldown_minutes = excluded.cooldown_minutes,
                 enabled = excluded.enabled,
                 note = excluded.note,
+                owner = CASE WHEN excluded.owner = '' THEN alert_rules.owner ELSE excluded.owner END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -129,6 +141,7 @@ def add_alert_rule(
                 max(1, int(cooldown_minutes)),
                 1 if enabled else 0,
                 note,
+                str(owner or ""),
                 now,
                 now,
             ),
@@ -143,12 +156,22 @@ def add_alert_rule(
     return _row_to_dict(row)
 
 
-def list_alert_rules(enabled_only: bool = False) -> list[dict[str, Any]]:
+def list_alert_rules(
+    enabled_only: bool = False, *, owner: str | None = None
+) -> list[dict[str, Any]]:
     _init_alerts()
-    clause = "WHERE enabled = 1" if enabled_only else ""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if enabled_only:
+        clauses.append("enabled = 1")
+    if owner is not None:
+        clauses.append("owner = ?")
+        params.append(str(owner))
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with _connect() as conn:
         rows = conn.execute(
-            f"SELECT * FROM alert_rules {clause} ORDER BY ticker, rule_type, threshold"
+            f"SELECT * FROM alert_rules {where} ORDER BY ticker, rule_type, threshold",
+            params,
         ).fetchall()
     return [_row_to_dict(row) for row in rows]
 
@@ -216,6 +239,7 @@ def record_alert_event(
     price: float | None = None,
     change_pct: float | None = None,
     payload: dict[str, Any] | None = None,
+    owner: str = "",
 ) -> dict[str, Any]:
     _init_alerts()
     now = _now()
@@ -224,8 +248,8 @@ def record_alert_event(
             """
             INSERT INTO alert_events
                 (rule_id, ticker, rule_type, level, message, price,
-                 change_pct, payload_json, triggered_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 change_pct, payload_json, owner, triggered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rule_id,
@@ -236,6 +260,7 @@ def record_alert_event(
                 price,
                 change_pct,
                 json.dumps(payload or {}, ensure_ascii=False),
+                str(owner or ""),
                 now,
             ),
         )
@@ -256,6 +281,7 @@ def list_alert_events(
     *,
     unacked_only: bool = False,
     ticker: str | None = None,
+    owner: str | None = None,
 ) -> list[dict[str, Any]]:
     _init_alerts()
     clauses: list[str] = []
@@ -265,6 +291,9 @@ def list_alert_events(
     if ticker:
         clauses.append("ticker = ?")
         params.append(str(ticker).strip())
+    if owner is not None:
+        clauses.append("owner = ?")
+        params.append(str(owner))
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(int(limit), 1000)))
     with _connect() as conn:
@@ -285,12 +314,18 @@ def ack_alert_event(event_id: int) -> bool:
     return cursor.rowcount > 0
 
 
-def ack_all_alert_events() -> int:
+def ack_all_alert_events(owner: str | None = None) -> int:
     _init_alerts()
     with _connect() as conn:
-        cursor = conn.execute(
-            "UPDATE alert_events SET acknowledged = 1 WHERE acknowledged = 0"
-        )
+        if owner is None:
+            cursor = conn.execute(
+                "UPDATE alert_events SET acknowledged = 1 WHERE acknowledged = 0"
+            )
+        else:
+            cursor = conn.execute(
+                "UPDATE alert_events SET acknowledged = 1 WHERE acknowledged = 0 AND owner = ?",
+                (str(owner),),
+            )
     return int(cursor.rowcount or 0)
 
 
@@ -324,18 +359,32 @@ def last_event_at(
     return row["triggered_at"] if row else None
 
 
-def alert_summary() -> dict[str, Any]:
+def alert_summary(owner: str | None = None) -> dict[str, Any]:
     _init_alerts()
     today = datetime.now().strftime("%Y-%m-%d")
     with _connect() as conn:
-        rules = conn.execute("SELECT COUNT(*) AS n FROM alert_rules WHERE enabled = 1").fetchone()
-        today_events = conn.execute(
-            "SELECT COUNT(*) AS n FROM alert_events WHERE triggered_at >= ?",
-            (today,),
-        ).fetchone()
-        unacked = conn.execute(
-            "SELECT COUNT(*) AS n FROM alert_events WHERE acknowledged = 0"
-        ).fetchone()
+        if owner is None:
+            rules = conn.execute("SELECT COUNT(*) AS n FROM alert_rules WHERE enabled = 1").fetchone()
+            today_events = conn.execute(
+                "SELECT COUNT(*) AS n FROM alert_events WHERE triggered_at >= ?",
+                (today,),
+            ).fetchone()
+            unacked = conn.execute(
+                "SELECT COUNT(*) AS n FROM alert_events WHERE acknowledged = 0"
+            ).fetchone()
+        else:
+            rules = conn.execute(
+                "SELECT COUNT(*) AS n FROM alert_rules WHERE enabled = 1 AND owner = ?",
+                (str(owner),),
+            ).fetchone()
+            today_events = conn.execute(
+                "SELECT COUNT(*) AS n FROM alert_events WHERE triggered_at >= ? AND owner = ?",
+                (today, str(owner)),
+            ).fetchone()
+            unacked = conn.execute(
+                "SELECT COUNT(*) AS n FROM alert_events WHERE acknowledged = 0 AND owner = ?",
+                (str(owner),),
+            ).fetchone()
     return {
         "enabled_rules": int(rules["n"] or 0) if rules else 0,
         "today_events": int(today_events["n"] or 0) if today_events else 0,

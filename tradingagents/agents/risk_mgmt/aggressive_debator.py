@@ -208,11 +208,31 @@ def create_risk_aggressive(llm):
         #   {history}：完整辩论历史（让 LLM 看到之前的辩论）
         #   {opponent_response}：对手最新论点（需要反驳的对象）
         # ====================================================================
-        prompt = f"""你是一名激进风险分析师。你的职责是质疑保守的风险评估，并主张更高的风险敞口。请评估提议的交易，论证为何交易员应当承担更多风险以最大化收益。
+        from tradingagents.agents.utils.agent_utils import (
+            build_instrument_context,
+        )
 
-质疑过度保守的风险管理做法，并强调过于谨慎所带来的机会成本。直接针对保守方或中性分析师的最新论点，用证据和自信将其观点逐一拆解。
+        instrument_context = build_instrument_context(
+            state.get("company_of_interest", ""),
+            state.get("analysis_horizon", "medium"),
+        )
+        strategy_brief = str(state.get("strategy_report") or "")[:600]
+        market_brief = str(state.get("market_report") or "")[:500]
+        fundamentals_brief = str(state.get("fundamentals_report") or "")[:500]
+        news_brief = str(state.get("news_report") or "")[:500]
+        prompt = f"""你是一名激进风险分析师。你的职责是质疑保守的风险评估，并主张在合规与风险可控前提下把握机会。请评估提议的交易，论证为何交易员可以承担相对更高的风险以提升收益。
 
-要有说服力、有信心，但始终用数据和推理支撑你的论断。
+质疑过度保守的风险管理做法，并强调过于谨慎所带来的机会成本。若辩论历史非空，请直接针对保守方或中性分析师的最新论点展开反驳；若为并行首轮评估，请独立基于事实材料给出激进视角方案。
+
+严格遵守 A 股交易制度（T+1、涨跌停、不可做空、整手交易），严禁编造不存在的风险指标，必须引用下方真实数据支撑论断。
+
+{instrument_context}
+
+客观事实锚点（策略/行情/基本面/新闻摘要）：
+- 策略与波动参考：{strategy_brief or '无'}
+- 市场技术面：{market_brief or '无'}
+- 基本面：{fundamentals_brief or '无'}
+- 新闻公告：{news_brief or '无'}
 
 交易员提议的计划：
 {trader_plan}

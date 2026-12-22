@@ -179,6 +179,9 @@
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadMarketReview()">市场复盘</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadNorthbound()">北向资金</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadDailyBriefing()">每日盘后简报</button>
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadMorningBriefing()">盘前投研早报</button>
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadNewsTimeline()">7×24 消息事件流</button>
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadPortfolioNewsImpact()">持仓新闻冲击</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadHotStocks()">热门股 / 涨停池</button>
             </div>
             <div class="fold-body" style="margin-top:10px;">
@@ -193,9 +196,12 @@
               </div>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadEarnings()">业绩预告 / 快报</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadDisclosure()">公告 / 研报 / 股东</button>
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadRumorVerifier()">小作文 / 传闻核查</button>
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadSectorGraph()">产业链图谱</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadSocial()">社媒舆情</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadMacro()">宏观 / 轮动 / 两融</button>
               <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadSentimentHistory()">市场情绪趋势</button>
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="loadTrackRecordCard()">实盘 vs 回测战绩</button>
             </div>
           </details>
 
@@ -433,6 +439,37 @@
               </div>
               <div class="tool-stats" id="disclosureStats"></div>
               <div id="disclosureBody" style="padding:0 16px 16px;"></div>
+            </div>
+            <div class="card tool-card" id="newsTimelineCard" style="grid-column: 1 / -1;">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">7×24 消息中心与统一事件流</div>
+                  <div class="chart-sub" id="newsTimelineSub">财联社电报 · 交易所公告 · 自选与持仓冲击归因</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="icon-btn" onclick="syncNewsCenter()">同步最新消息</button>
+                  <button class="icon-btn" onclick="loadNewsTimeline()">刷新事件流</button>
+                  <button class="icon-btn" onclick="loadPortfolioNewsImpact()">持仓冲击</button>
+                  <button class="icon-btn" onclick="document.getElementById('newsTimelineCard').classList.remove('show')">关闭</button>
+                </div>
+              </div>
+              <div class="tool-stats" id="newsTimelineStats"></div>
+              <div id="newsTimelineBody" style="padding:0 16px 16px;"></div>
+            </div>
+            <div class="card tool-card" id="rumorVerifyCard" style="grid-column: 1 / -1;">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">小作文核查 / 产业链图谱 / 战绩追踪</div>
+                  <div class="chart-sub" id="rumorVerifySub">多级信源交叉核查（官方公告 vs 一线电报 vs 社媒传闻）</div>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <input class="input" id="rumorClaimInput" placeholder="输入待核查的传闻或关键词（可选）" style="min-width:220px;">
+                  <button class="icon-btn" onclick="loadRumorVerifier()">立即核查</button>
+                  <button class="icon-btn" onclick="document.getElementById('rumorVerifyCard').classList.remove('show')">关闭</button>
+                </div>
+              </div>
+              <div class="tool-stats" id="rumorVerifyStats"></div>
+              <div id="rumorVerifyBody" style="padding:0 16px 16px;"></div>
             </div>
             <div class="card tool-card" id="macroCard" style="grid-column: 1 / -1;">
               <div class="chart-head">
@@ -989,6 +1026,11 @@
                 <option value="volume_ratio_above">量比超过</option>
                 <option value="turnover_above">换手率超过</option>
                 <option value="amount_above">成交额超过</option>
+                <option value="change_5m_above">5分钟急拉超过(%)</option>
+                <option value="change_5m_below">5分钟急跌超过(%)</option>
+                <option value="speed_above">涨速超过(%/分)</option>
+                <option value="limit_up_seal">封板涨停</option>
+                <option value="limit_up_open">涨停炸板</option>
               </select>
               <input class="input" id="alertThreshold" type="number" step="0.01" placeholder="阈值">
               <input class="input" id="alertCooldown" type="number" min="1" step="1" value="30" placeholder="冷却分钟">

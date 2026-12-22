@@ -257,16 +257,42 @@ def create_research_manager(llm, memory):
         #   {instrument_context}：公司上下文信息
         #   {history}：完整的辩论历史
         # ====================================================================
-        prompt = f"""作为投资组合经理兼辩论主持人，你的职责是批判性地评估本轮辩论，并做出明确的决策：支持熊方分析师、支持牛方分析师，或者仅在论证充分时才选择持有。
+        strategy_report = state.get("strategy_report", "")
+        evidence_brief = "\n".join(
+            part
+            for part in (
+                f"- 市场/技术面摘要：{(market_research_report or '')[:600]}"
+                if market_research_report
+                else "",
+                f"- 社媒舆情摘要：{(sentiment_report or '')[:400]}"
+                if sentiment_report
+                else "",
+                f"- 新闻与公告摘要：{(news_report or '')[:600]}"
+                if news_report
+                else "",
+                f"- 基本面摘要：{(fundamentals_report or '')[:600]}"
+                if fundamentals_report
+                else "",
+                f"- 策略扫描摘要：{(strategy_report or '')[:400]}"
+                if strategy_report
+                else "",
+            )
+            if part
+        )
 
-请简洁地总结双方的关键论点，聚焦于最有说服力的证据或推理。你的推荐——买入、卖出或持有——必须清晰且可操作。不要仅仅因为双方都有合理之处就默认选择持有；要基于辩论中最有力的论点表明立场。
+        prompt = f"""作为投资组合经理兼辩论主持人，你的职责是批判性地评估本轮辩论并对照原始研究报告核验双方论据，做出客观、审慎的决策：支持多方、支持空方，或在多空证据势均力敌、核心信息缺失、风险收益比不占优时客观选择持有/观望。
+
+请简洁地总结双方的关键论点，聚焦于最有说服力且可核验的证据与数据。你的推荐——买入、卖出或持有——必须清晰、客观且可操作。严禁在证据不足或矛盾未解时强行站队。
 
 此外，为交易员制定一份详细的投资计划。该计划应包含：
 
-你的推荐（Your Recommendation）：由最具说服力的论点支撑的明确立场。
-理由（Rationale）：解释为何这些论点会导致你的结论。
-战略行动（Strategic Actions）：实施该建议的具体步骤。
+你的推荐（Your Recommendation）：由最具说服力的证据支撑的明确立场（买入/持有/卖出）。
+理由（Rationale）：解释为何这些证据导致你的结论，并标注核心不确定性。
+战略行动（Strategic Actions）：符合 A 股交易制度（T+1、涨跌停、不可做空、整手交易）的具体执行步骤。
 请考虑你在类似情境下犯过的错误。利用这些经验来优化你的决策过程，确保你在持续学习和改进。请以对话式的口吻呈现你的分析，就像自然交谈一样，不要使用特殊格式。
+
+以下是原始研究报告关键摘录（供你独立核验多空论据，防止听信片面转述）：
+{evidence_brief or '（无原始报告摘录）'}
 
 以下是你过往对错误的反思：
 "{past_memory_str}"

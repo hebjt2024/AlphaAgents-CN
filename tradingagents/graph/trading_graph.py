@@ -1126,6 +1126,19 @@ flowchart TD
         required_reports = tuple(getattr(self, "selected_analysts", ()) or ())
         state["decision_structured"] = structured
         state["model_decision"] = model_decision
+        # 在证据门禁之前先挂载当前已采集的数据溯源，确保防引用幻觉检查真实生效
+        try:
+            from tradingagents.services.provenance import (
+                is_running as _prov_running,
+            )
+            from tradingagents.services.provenance import (
+                snapshot as _prov_snapshot,
+            )
+
+            if _prov_running() and "data_provenance" not in state:
+                state["data_provenance"] = _prov_snapshot()
+        except Exception:
+            pass
         evidence = assess_analysis_evidence(
             state,
             model_decision,

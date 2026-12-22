@@ -22,13 +22,64 @@ def _top_name(items: list[dict[str, Any]] | None) -> str:
     return f"{name}（{float(change):+.2f}%）"
 
 
-def build_daily_briefing(date: str | None = None) -> dict[str, Any]:
-    """生成每日盘后简报。"""
+def _recent_news_section(
+    *,
+    owner: str | None = None,
+    account: str | None = None,
+    hours: int = 24,
+) -> dict[str, Any]:
+    """从持久化消息中心提取近 N 小时重要快讯、自选/持仓公告与持仓冲击归因。"""
+    try:
+        from datetime import timedelta
+
+        from tradingagents.services.news_aggregator import collect_user_tickers
+        from tradingagents.services.sector_graph import portfolio_news_impact_report
+        from tradingagents.storage.news_store import list_news_events
+        from tradingagents.timeutil import now_cn
+
+        since = (
+            now_cn().replace(tzinfo=None) - timedelta(hours=max(1, int(hours)))
+        ).isoformat(timespec="seconds")
+        tickers, holdings = collect_user_tickers(owner=owner, account=account)
+        macro_news = list_news_events(
+            since=since, max_authority_tier=2, limit=8
+        )
+        watch_news = (
+            list_news_events(tickers=tickers, since=since, limit=10)
+            if tickers
+            else []
+        )
+        portfolio_impact = portfolio_news_impact_report(
+            account=account, owner=owner, days=max(1, hours // 24 or 1), limit=8
+        )
+        return {
+            "macro_news": macro_news,
+            "watchlist_news": watch_news,
+            "portfolio_impact": portfolio_impact,
+            "holdings": sorted(holdings),
+        }
+    except Exception:
+        return {
+            "macro_news": [],
+            "watchlist_news": [],
+            "portfolio_impact": {"items": [], "summary": ""},
+            "holdings": [],
+        }
+
+
+def build_daily_briefing(
+    date: str | None = None,
+    *,
+    owner: str | None = None,
+    account: str | None = None,
+) -> dict[str, Any]:
+    """生成每日盘后简报（市场复盘 + 自选股策略预警 + 重要新闻公告 + 持仓冲击）。"""
     from tradingagents.services.market_review import build_market_review
     from tradingagents.services.strategy_alerts import build_strategy_alerts
 
     review = build_market_review(date)
     alerts = build_strategy_alerts(end_date=date, only_triggered=True)
+    news_digest = _recent_news_section(owner=owner, account=account, hours=24)
 
     review_summary = review.get("summary") or {}
     breadth = review.get("breadth") or {}
@@ -68,6 +119,7 @@ def build_daily_briefing(date: str | None = None) -> dict[str, Any]:
         "summary": summary,
         "review": review,
         "alerts": alerts,
+        "news_digest": news_digest,
         "warnings": warnings,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "disclaimer": "本简报由规则化策略与实时行情生成，仅供研究参考，不构成投资建议。",
@@ -118,6 +170,29 @@ def format_daily_briefing_markdown(briefing: dict[str, Any]) -> str:
         alerts_md = format_strategy_alerts_markdown(alerts)
     if alerts_md:
         lines.extend([alerts_md, ""])
+
+    news_digest = briefing.get("news_digest") or {}
+    macro_news = news_digest.get("macro_news") or []
+    watch_news = news_digest.get("watchlist_news") or []
+    impact = news_digest.get("portfolio_impact") or {}
+    impact_items = impact.get("items") or []
+    if macro_news or watch_news or impact_items:
+        lines.append("## 重要消息与公告摘要")
+        if impact_items:
+            lines.append(f"- **持仓冲击提示**：{impact.get('summary', '')}")
+            for item in impact_items[:4]:
+                lines.append(
+                    f"  - [{item.get('source_name', '消息')}] {item.get('title', '')[:60]}（{item.get('summary', '')}）"
+                )
+        for item in watch_news[:5]:
+            lines.append(
+                f"- [自选/{item.get('source_name', '')}] {item.get('title', '')[:70]}（{str(item.get('published_at') or '')[:16]}）"
+            )
+        for item in macro_news[:5]:
+            lines.append(
+                f"- [宏观/{item.get('source_name', '')}] {item.get('title', '')[:70]}（{str(item.get('published_at') or '')[:16]}）"
+            )
+        lines.append("")
 
     lines.append("## 明日关注")
     items = alerts.get("items") or []
@@ -180,3 +255,64 @@ def send_daily_briefing(
     text = briefing.get("markdown") or format_daily_briefing_markdown(briefing)
     briefing["notify"] = send_notification(title, text)
     return briefing
+
+
+def build_morning_briefing(
+    date: str | None = None,
+    *,
+    owner: str | None = None,
+    account: str | None = None,
+) -> dict[str, Any]:
+    """生成盘前早报（隔夜 7x24 快讯 + 盘前/隔夜自选与持仓公告 + 持仓冲击评估）。"""
+    as_of = str(date or _today_cn().isoformat())[:10]
+    digest = _recent_news_section(owner=owner, account=account, hours=18)
+    macro_news = digest.get("macro_news") or []
+    watch_news = digest.get("watchlist_news") or []
+    impact = digest.get("portfolio_impact") or {}
+    impact_items = impact.get("items") or []
+
+    lines = [f"# A 股盘前投研早报 {as_of}", ""]
+    lines.append("## 一、持仓相关突发与冲击提示")
+    if impact_items:
+        lines.append(f"- {impact.get('summary', '')}")
+        for item in impact_items[:6]:
+            lines.append(
+                f"- **[{item.get('source_name', '')}]** {item.get('title', '')[:72]} — {item.get('summary', '')}"
+            )
+    else:
+        lines.append("- 隔夜暂无直接命中当前持仓的高影响消息。")
+    lines.append("")
+
+    lines.append("## 二、自选股隔夜公告与新闻")
+    if watch_news:
+        for item in watch_news[:8]:
+            lines.append(
+                f"- [{item.get('source_name', '')}] {item.get('title', '')[:75]}（{str(item.get('published_at') or '')[:16]}）"
+            )
+    else:
+        lines.append("- 暂无自选股隔夜新增消息。")
+    lines.append("")
+
+    lines.append("## 三、隔夜重要宏观与 7×24 快讯")
+    if macro_news:
+        for item in macro_news[:8]:
+            lines.append(
+                f"- [{item.get('source_name', '')}] {item.get('title', '')[:75]}（{str(item.get('published_at') or '')[:16]}）"
+            )
+    else:
+        lines.append("- 暂无隔夜宏观快讯入库（可先触发消息中心刷新）。")
+    lines.append("")
+    lines.append("> 本早报基于公开公告与财经快讯自动汇总，仅供投研参考，不构成投资建议。")
+
+    return {
+        "success": True,
+        "type": "morning",
+        "as_of": as_of,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "macro_count": len(macro_news),
+        "watchlist_news_count": len(watch_news),
+        "portfolio_impact_count": len(impact_items),
+        "news_digest": digest,
+        "markdown": "\n".join(lines),
+        "disclaimer": "本早报基于公开公告与财经快讯自动汇总，仅供投研参考，不构成投资建议。",
+    }

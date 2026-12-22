@@ -31,6 +31,7 @@ _SCHEDULED_COLUMN_MIGRATIONS: dict[str, str] = {
     "retry_count": "INTEGER NOT NULL DEFAULT 0",
     "next_retry_at": "TEXT",
     "last_error": "TEXT",
+    "owner": "TEXT NOT NULL DEFAULT ''",
 }
 
 DEFAULT_CLAIM_TTL_SECONDS = 3600
@@ -117,6 +118,7 @@ def _row_to_dict(row) -> dict[str, Any]:
     item["claimed_by"] = row["claimed_by"] if "claimed_by" in keys else None
     item["retry_count"] = int(row["retry_count"]) if "retry_count" in keys else 0
     item["last_error"] = (row["last_error"] if "last_error" in keys else "") or ""
+    item["owner"] = (row["owner"] if "owner" in keys else "") or ""
     return item
 
 
@@ -124,6 +126,7 @@ def add_scheduled_job(
     ticker: str,
     name: str = "",
     schedule_time: str = "18:00",
+    owner: str = "",
 ) -> dict[str, Any]:
     _init_scheduled()
     ticker = str(ticker or "").strip()
@@ -136,14 +139,15 @@ def add_scheduled_job(
         conn.execute(
             """
             INSERT INTO scheduled_jobs
-                (ticker, name, schedule_time, enabled, created_at, updated_at)
-            VALUES (?, ?, ?, 1, ?, ?)
+                (ticker, name, schedule_time, enabled, owner, created_at, updated_at)
+            VALUES (?, ?, ?, 1, ?, ?, ?)
             ON CONFLICT(ticker, schedule_time) DO UPDATE SET
                 name = excluded.name,
                 enabled = 1,
+                owner = CASE WHEN excluded.owner = '' THEN scheduled_jobs.owner ELSE excluded.owner END,
                 updated_at = excluded.updated_at
             """,
-            (ticker, name, time_value, now, now),
+            (ticker, name, time_value, str(owner or ""), now, now),
         )
         row = conn.execute(
             "SELECT * FROM scheduled_jobs WHERE ticker = ? AND schedule_time = ?",
@@ -152,12 +156,18 @@ def add_scheduled_job(
     return _row_to_dict(row)
 
 
-def list_scheduled_jobs() -> list[dict[str, Any]]:
+def list_scheduled_jobs(owner: str | None = None) -> list[dict[str, Any]]:
     _init_scheduled()
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM scheduled_jobs ORDER BY schedule_time, id"
-        ).fetchall()
+        if owner is None:
+            rows = conn.execute(
+                "SELECT * FROM scheduled_jobs ORDER BY schedule_time, id"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE owner = ? ORDER BY schedule_time, id",
+                (str(owner),),
+            ).fetchall()
     return [_row_to_dict(row) for row in rows]
 
 
@@ -230,15 +240,24 @@ def mark_scheduled_failure(job_id: int, error: str) -> None:
 
     只有成功才会调用 :func:`mark_scheduled_run`，失败的任务因此仍然是"待运行"，
     下一轮 tick 会重新执行（受重试次数上限与退避时间约束）。
+    跨自然日后首次失败会自动重置 retry_count，避免历史失败导致任务永久停摆。
     """
+    from tradingagents.timeutil import now_cn
+
     _init_scheduled()
-    now_dt = datetime.now()
+    now_dt = now_cn().replace(tzinfo=None)
+    today_iso = now_dt.strftime("%Y-%m-%d")
     now = now_dt.isoformat(timespec="seconds")
     with _connect() as conn:
         row = conn.execute(
-            "SELECT retry_count FROM scheduled_jobs WHERE id = ?", (int(job_id),)
+            "SELECT retry_count, updated_at FROM scheduled_jobs WHERE id = ?",
+            (int(job_id),),
         ).fetchone()
-        attempts = int(row["retry_count"] or 0) + 1 if row else 1
+        prev_count = int(row["retry_count"] or 0) if row else 0
+        prev_day = str(row["updated_at"] or "")[:10] if row else ""
+        if prev_day and prev_day < today_iso:
+            prev_count = 0
+        attempts = prev_count + 1
         try:
             base = float(os.getenv("SCHEDULE_RETRY_BASE_SECONDS", "60"))
         except ValueError:
@@ -246,20 +265,32 @@ def mark_scheduled_failure(job_id: int, error: str) -> None:
         delay = min(3600.0, max(30.0, base * (2 ** max(0, attempts - 1))))
         next_retry = (now_dt + timedelta(seconds=delay)).isoformat(timespec="seconds")
         conn.execute(
-            "UPDATE scheduled_jobs SET retry_count = retry_count + 1, "
+            "UPDATE scheduled_jobs SET retry_count = ?, "
             "next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-            (next_retry, str(error)[:500], now, int(job_id)),
+            (attempts, next_retry, str(error)[:500], now, int(job_id)),
         )
 
 
 def due_scheduled_jobs(now_time: str, today: str) -> list[dict[str, Any]]:
+    from tradingagents.timeutil import now_cn
+
     _init_scheduled()
     try:
         max_attempts = max(1, int(os.getenv("SCHEDULE_MAX_ATTEMPTS", "3")))
     except ValueError:
         max_attempts = 3
-    now = datetime.now().isoformat(timespec="seconds")
+    now = now_cn().replace(tzinfo=None).isoformat(timespec="seconds")
     with _connect() as conn:
+        # 跨自然日自动清零前一日残留的重试计数与退避窗口，防止任务永久卡死
+        conn.execute(
+            """
+            UPDATE scheduled_jobs
+            SET retry_count = 0, next_retry_at = NULL
+            WHERE retry_count > 0
+              AND substr(COALESCE(updated_at, ''), 1, 10) < ?
+            """,
+            (today,),
+        )
         rows = conn.execute(
             """
             SELECT * FROM scheduled_jobs

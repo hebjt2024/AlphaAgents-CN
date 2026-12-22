@@ -372,6 +372,13 @@ def assess_analysis_evidence(
         date_status = "missing"
         date_detail = f"行情日期 {as_of.isoformat()} 晚于分析日 {trade_date.isoformat()}"
         future = True
+    elif (trade_date - as_of).days > 21:
+        date_status = "missing"
+        date_detail = (
+            f"行情严重滞后（最新行情 {as_of.isoformat()}，落后分析日 "
+            f"{(trade_date - as_of).days} 天，超过 21 天阈值）"
+        )
+        future = True
     else:
         date_status = "ok"
         date_detail = f"行情日期 {as_of.isoformat()} 不晚于分析日 {trade_date.isoformat()}"
@@ -383,6 +390,22 @@ def assess_analysis_evidence(
         result.get("as_of"),
         blocks=future,
     )
+
+    # 接入 data_quality 异常拦截（如本地行情存在 OHLC 不自洽或非正价）
+    data_quality = result.get("data_quality")
+    if isinstance(data_quality, dict) and data_quality.get("healthy") is False:
+        err_msgs = [
+            str(issue.get("message") or issue.get("code") or "")
+            for issue in (data_quality.get("issues") or [])
+            if isinstance(issue, dict) and issue.get("level") == "error"
+        ]
+        add_item(
+            "行情质量校验",
+            "missing",
+            "；".join(err_msgs[:3]) or "本地行情未通过内部一致性检查",
+            result.get("as_of"),
+            blocks=True,
+        )
 
     report_text = str(state.get("strategy_report") or "")
     result_error = str(result.get("error") or result.get("errors") or "")
@@ -426,18 +449,31 @@ def assess_analysis_evidence(
         blocks=scan_failed or all_strategies_failed,
     )
 
-    for required in required_reports or ():
+    failed_report_count = 0
+    required_list = list(required_reports or ())
+    for required in required_list:
         key = str(required or "").strip()
         report_field, label = _REPORT_FIELDS.get(key, (key, key or "分析师报告"))
         report = state.get(report_field)
         failed = _report_failed(report)
         missing = not str(report or "").strip() or failed
+        if failed:
+            failed_report_count += 1
         detail = (
             "报告缺失"
             if not str(report or "").strip()
             else ("报告生成失败：" + str(report).strip()[:160] if failed else "报告已生成")
         )
         add_item(label, "missing" if missing else "ok", detail, state.get("trade_date"))
+
+    if required_list and failed_report_count == len(required_list):
+        add_item(
+            "分析师报告完整性",
+            "missing",
+            f"全部 {len(required_list)} 位必选分析师均执行失败，无法支撑方向性判断",
+            state.get("trade_date"),
+            blocks=True,
+        )
 
     citations = [
         citation

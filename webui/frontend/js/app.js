@@ -366,6 +366,18 @@ function handleMessage(msg) {
       finishAnalysis(msg.data || {}, 'completed');
       clearActiveJob(jobId);
       break;
+    case 'alert_events': {
+      const evs = msg.events || [];
+      if (evs.length) {
+        showToast(`盘中告警触发 ${evs.length} 条：${evs[0].message || ''}`, 'err');
+      }
+      break;
+    }
+    case 'news_synced':
+      if (msg.inserted) {
+        showToast(`7×24 消息中心新增 ${msg.inserted} 条快讯/公告`, 'ok');
+      }
+      break;
     case 'error':
       failAnalysis((msg.data && msg.data.message) || '未知错误', msg.data && msg.data.traceback, jobId);
       break;
@@ -4899,6 +4911,213 @@ function setupScrollListener() {
       }
     });
   });
+/* ================= P1/P2：7×24 消息流 / 小作文核查 / 持仓冲击 / 产业链 / 早报 / 战绩 ================= */
+async function syncNewsCenter() {
+  const card = $('newsTimelineCard');
+  if (card) card.classList.add('show');
+  $('newsTimelineStats').innerHTML = '<span class="muted">正在多源并行同步财联社电报与自选/持仓公告…</span>';
+  try {
+    const ticker = currentTicker();
+    const qs = ticker ? '?tickers=' + encodeURIComponent(ticker) : '';
+    const data = await apiFetch('/api/news/sync' + qs, { method: 'POST' });
+    showToast(`消息同步完成：新增 ${data.inserted || 0} 条，去重 ${data.deduplicated || 0} 条`, 'ok');
+    await loadNewsTimeline();
+  } catch (e) {
+    $('newsTimelineStats').innerHTML = `<span class="down">同步失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+async function loadNewsTimeline() {
+  const card = $('newsTimelineCard');
+  if (card) card.classList.add('show');
+  $('newsTimelineStats').innerHTML = '<span class="muted">加载 7×24 统一事件流…</span>';
+  $('newsTimelineBody').innerHTML = '';
+  try {
+    const data = await apiFetch('/api/timeline?days=7&limit=60');
+    const items = data.items || [];
+    const st = data.stats || {};
+    $('newsTimelineSub').textContent = `统一时间轴 · 共 ${items.length} 条 · 涉及持仓 ${data.holdings_related_count || 0} 条`;
+    $('newsTimelineStats').innerHTML = `
+      <span>消息库总量 <b>${st.total || 0}</b></span>
+      <span>未读 <b>${st.unread || 0}</b></span>
+      <span>影响持仓 <b class="warn">${data.holdings_related_count || 0}</b></span>
+      <span class="muted">最新采集 ${escapeHtml(st.latest_fetched_at || '-')}</span>`;
+    if (!items.length) {
+      $('newsTimelineBody').innerHTML = '<div class="hint">暂无持久化消息，请点击上方「同步最新消息」拉取财联社 7×24 电报与官方公告。</div>';
+      return;
+    }
+    const rows = items.map(item => `
+      <tr>
+        <td class="muted">${escapeHtml(String(item.published_at || '').slice(5, 16))}</td>
+        <td><span class="badge">${escapeHtml(item.authority_label || item.source_name || '')}</span></td>
+        <td>${item.affects_holdings ? '<span class="warn">[持仓]</span> ' : ''}<b>${escapeHtml(item.title || '')}</b>
+            ${item.summary ? `<div class="muted" style="font-size:11px;">${escapeHtml(item.summary.slice(0, 120))}</div>` : ''}</td>
+        <td>${escapeHtml((item.tickers || []).join(', ') || '-')}</td>
+        <td>${levelBadge(item.impact_level === 'high' ? 'danger' : item.impact_level === 'medium' ? 'warn' : 'ok')}</td>
+      </tr>`).join('');
+    $('newsTimelineBody').innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>信源分级</th><th>事件标题与摘要</th><th>标的</th><th>级别</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+  } catch (e) {
+    $('newsTimelineStats').innerHTML = `<span class="down">加载失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+async function loadPortfolioNewsImpact() {
+  const card = $('newsTimelineCard');
+  if (card) card.classList.add('show');
+  $('newsTimelineStats').innerHTML = '<span class="muted">正在分析近期消息对当前持仓的冲击…</span>';
+  $('newsTimelineBody').innerHTML = '';
+  try {
+    const data = await apiFetch('/api/portfolio/news-impact?days=3&limit=20');
+    const items = data.items || [];
+    $('newsTimelineSub').textContent = '持仓新闻与公告冲击归因';
+    $('newsTimelineStats').innerHTML = `
+      <span>命中持仓消息 <b>${data.total || 0}</b> 条</span>
+      <span>高危利空 <b class="down">${data.high_risk_count || 0}</b> 条</span>
+      <span class="muted">${escapeHtml(data.summary || '')}</span>`;
+    if (!items.length) {
+      $('newsTimelineBody').innerHTML = '<div class="hint">近 3 天暂无直接命中当前组合持仓或所属产业链的高影响消息。</div>';
+      return;
+    }
+    const rows = items.map(item => `
+      <tr>
+        <td class="muted">${escapeHtml(String(item.published_at || '').slice(5, 16))}</td>
+        <td><b>${escapeHtml(item.title || '')}</b><div class="muted" style="font-size:11px;">${escapeHtml(item.source_name || '')}</div></td>
+        <td>${escapeHtml((item.affected_holdings || []).map(h => `${h.name}(${h.weight_pct}% · ${h.relation})`).join('；'))}</td>
+        <td><b>${Number(item.exposed_weight_pct || 0).toFixed(1)}%</b></td>
+      </tr>`).join('');
+    $('newsTimelineBody').innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>消息</th><th>受影响持仓与关联路径</th><th>合计敞口</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+  } catch (e) {
+    $('newsTimelineStats').innerHTML = `<span class="down">分析失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+async function loadRumorVerifier() {
+  const ticker = requireTicker();
+  if (!ticker) return;
+  const card = $('rumorVerifyCard');
+  if (card) card.classList.add('show');
+  const claim = ($('rumorClaimInput') && $('rumorClaimInput').value || '').trim();
+  $('rumorVerifyStats').innerHTML = '<span class="muted">多级信源交叉核查中…</span>';
+  $('rumorVerifyBody').innerHTML = '';
+  try {
+    const data = await apiFetch(
+      '/api/rumor/verify?ticker=' + encodeURIComponent(ticker) +
+      (claim ? '&claim=' + encodeURIComponent(claim) : '')
+    );
+    const cls = data.verdict === 'official_confirmed' ? 'ok'
+      : data.verdict === 'officially_debunked' || data.verdict === 'social_rumor_only' ? 'down' : 'warn';
+    $('rumorVerifySub').textContent = `${data.ticker || ticker} · 小作文与传闻多源核查`;
+    $('rumorVerifyStats').innerHTML = `
+      <span>核查结论 <b class="${cls}">${escapeHtml(data.label || '-')}</b></span>
+      <span>置信度 <b>${data.confidence || 0}%</b></span>
+      <span>官方证据 <b>${(data.official_evidence || []).length}</b> 条</span>
+      <span>权威媒体 <b>${(data.media_evidence || []).length}</b> 条</span>`;
+    const evList = [...(data.official_evidence || []), ...(data.media_evidence || [])]
+      .map(e => `<li>[${escapeHtml(e.source_name || '')}] ${escapeHtml(e.title || '')} <span class="muted">(${escapeHtml(String(e.published_at || '').slice(0, 10))})</span></li>`)
+      .join('');
+    $('rumorVerifyBody').innerHTML = `
+      <div class="hint">${escapeHtml(data.summary || '')}</div>
+      ${evList ? `<ul class="hint" style="margin-top:8px;">${evList}</ul>` : ''}`;
+  } catch (e) {
+    $('rumorVerifyStats').innerHTML = `<span class="down">核查失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+async function loadSectorGraph() {
+  const card = $('rumorVerifyCard');
+  if (card) card.classList.add('show');
+  const ticker = currentTicker();
+  $('rumorVerifyStats').innerHTML = '<span class="muted">加载行业与产业链图谱…</span>';
+  $('rumorVerifyBody').innerHTML = '';
+  try {
+    const qs = ticker ? '?ticker=' + encodeURIComponent(ticker) : '';
+    const data = await apiFetch('/api/sectors/graph' + qs);
+    $('rumorVerifySub').textContent = data.sector ? `${data.sector} · 产业链上下游映射` : 'A 股核心行业与产业链图谱';
+    if (data.sector && data.leaders) {
+      $('rumorVerifyStats').innerHTML = `
+        <span>板块 <b>${escapeHtml(data.sector)}</b>（${escapeHtml(data.category || '')}）</span>
+        <span>上游 <b>${(data.upstream || []).map(u => escapeHtml(u.sector)).join(' / ') || '无'}</b></span>
+        <span>下游 <b>${(data.downstream || []).map(d => escapeHtml(d.sector)).join(' / ') || '无'}</b></span>`;
+      $('rumorVerifyBody').innerHTML = `
+        <div class="hint">代表龙头：${(data.leaders || []).map(l => `${escapeHtml(l.name)}(${escapeHtml(l.ticker)})`).join('、')}</div>
+        <div class="hint" style="margin-top:6px;">关联关键词：${(data.keywords || []).map(escapeHtml).join('、')}</div>`;
+    } else {
+      const rows = (data.sectors || []).map(s => `
+        <tr>
+          <td><b>${escapeHtml(s.sector)}</b></td>
+          <td class="muted">${escapeHtml((s.upstream || []).join('、') || '-')}</td>
+          <td class="muted">${escapeHtml((s.downstream || []).join('、') || '-')}</td>
+          <td>${(s.leaders || []).map(l => `${escapeHtml(l.name)}(${escapeHtml(l.ticker)})`).join('、')}</td>
+        </tr>`).join('');
+      $('rumorVerifyStats').innerHTML = `<span>已收录核心板块 <b>${data.total || 0}</b> 个</span>`;
+      $('rumorVerifyBody').innerHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>板块</th><th>上游</th><th>下游</th><th>代表龙头</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+    }
+  } catch (e) {
+    $('rumorVerifyStats').innerHTML = `<span class="down">加载失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+async function loadMorningBriefing() {
+  const card = $('dailyBriefingCard');
+  if (card) card.classList.add('show');
+  $('dailyBriefingSummary').innerHTML = '<span class="muted">生成盘前早报中…</span>';
+  $('dailyBriefingBody').innerHTML = '';
+  try {
+    const data = await apiFetch('/api/briefings/morning');
+    state.lastDailyBriefing = data;
+    $('dailyBriefingSub').textContent = `${data.as_of || ''} · 盘前投研早报`;
+    $('dailyBriefingSummary').innerHTML = `
+      <span>日期 <b>${escapeHtml(data.as_of || '-')}</b></span>
+      <span>持仓冲击 <b>${data.portfolio_impact_count || 0}</b> 条</span>
+      <span>自选公告/新闻 <b>${data.watchlist_news_count || 0}</b> 条</span>
+      <span>隔夜快讯 <b>${data.macro_count || 0}</b> 条</span>`;
+    $('dailyBriefingBody').innerHTML = `<div class="md">${renderMarkdown(data.markdown || '')}</div>`;
+  } catch (e) {
+    $('dailyBriefingSummary').innerHTML = `<span class="down">早报生成失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+async function loadTrackRecordCard() {
+  const card = $('rumorVerifyCard');
+  if (card) card.classList.add('show');
+  $('rumorVerifyStats').innerHTML = '<span class="muted">计算防篡改历史战绩（实盘 vs 回测）…</span>';
+  $('rumorVerifyBody').innerHTML = '';
+  try {
+    const data = await apiFetch('/api/evaluation/track-record?limit=60');
+    const live = (data.live_calls && data.live_calls.overall) || {};
+    const back = (data.backfills && data.backfills.overall) || {};
+    const scr = data.screener_track_record || {};
+    $('rumorVerifySub').textContent = '防篡改分口径历史推荐战绩（次日开盘成交 · 扣费后净收益）';
+    $('rumorVerifyStats').innerHTML = `
+      <span>实盘前瞻 <b>${data.live_count || 0}</b> 条（命中率 ${(Number(live.hit_rate || 0) * 100).toFixed(1)}%）</span>
+      <span>历史补跑 <b>${data.backfill_count || 0}</b> 条（命中率 ${(Number(back.hit_rate || 0) * 100).toFixed(1)}%）</span>
+      <span>可成交率 <b>${(Number(data.tradable_ratio || 1) * 100).toFixed(1)}%</b></span>
+      <span>选股池命中 <b>${(Number(scr.hit_rate || 0) * 100).toFixed(1)}%</b>（${scr.evaluated_picks || 0} 样本）</span>`;
+    $('rumorVerifyBody').innerHTML = `
+      <div class="hint">实盘平均前瞻收益：${(Number(live.avg_forward_return || 0) * 100).toFixed(2)}%
+      ${data.avg_excess_return !== null && data.avg_excess_return !== undefined ? ` · 相对沪深300超额 ${(Number(data.avg_excess_return) * 100).toFixed(2)}%` : ''}</div>
+      <div class="hint" style="margin-top:6px;">${escapeHtml(data.disclaimer || '')}</div>`;
+  } catch (e) {
+    $('rumorVerifyStats').innerHTML = `<span class="down">战绩计算失败: ${escapeHtml(String(e))}</span>`;
+  }
+}
+
+Object.assign(window, {
+  syncNewsCenter,
+  loadNewsTimeline,
+  loadPortfolioNewsImpact,
+  loadRumorVerifier,
+  loadSectorGraph,
+  loadMorningBriefing,
+  loadTrackRecordCard,
+});
+
   await initAuth();
   await loadPresets();
   await loadDefaults();

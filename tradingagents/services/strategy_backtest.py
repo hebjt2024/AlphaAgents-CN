@@ -329,12 +329,18 @@ def _forward_observations(
         exit_price = float(frame["Close"].iloc[exit_idx])
         if entry <= 0 or exit_price <= 0:
             continue
+        direction = str(point.get("direction") or "bullish")
+        raw_ret = exit_price / entry - 1
+        # 看空信号方向反转计分：下跌为正收益（避险/看空正确），上涨为负收益
+        signed_ret = -raw_ret if direction == "bearish" else raw_ret
         observations.append(
             {
                 "index": index,
                 "entry_index": entry_idx,
                 "exit_index": exit_idx,
-                "return": exit_price / entry - 1,
+                "direction": direction,
+                "raw_return": raw_ret,
+                "return": signed_ret,
             }
         )
     return observations
@@ -421,8 +427,13 @@ def _simulate(
             # 看空/避险：只有出现看空信号才空仓，否则一直持有
             signals[index] = 0 if (triggered and direction == "bearish") else 1
         else:
-            # 多头：触发看多才买入
-            signals[index] = 1 if (triggered and direction == "bullish") else 0
+            # 多头事件信号：1=触发买入，-1=明确看空离场，0=无信号继续持有至止损/止盈/最长持有期
+            if triggered and direction == "bullish":
+                signals[index] = 1
+            elif triggered and direction == "bearish":
+                signals[index] = -1
+            else:
+                signals[index] = 0
 
     result = simulate_trades(
         frame,
@@ -435,6 +446,7 @@ def _simulate(
         start_index=min(start, max(0, n - 1)),
         atr_values=atr_values,
         gap_map=gap_map,
+        hold_until_exit=(mode != "avoid"),
     )
     summary = result.summary(100000.0)
     summary["type"] = mode

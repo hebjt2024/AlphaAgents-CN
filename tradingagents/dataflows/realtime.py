@@ -102,13 +102,16 @@ def market_session(now: datetime | None = None) -> dict[str, Any]:
         }
 
     clock = current.hour * 60 + current.minute
-    if clock < 9 * 60 + 30:
+    secs = clock * 60 + current.second
+    if secs < 9 * 3600 + 15 * 60:
         status, label = "pre_open", "开盘前"
-    elif clock <= 11 * 60 + 30:
+    elif secs < 9 * 3600 + 30 * 60:
+        status, label = "call_auction", "集合竞价"
+    elif secs <= 11 * 3600 + 30 * 60:
         status, label = "open", "上午交易"
-    elif clock < 13 * 60:
+    elif secs < 13 * 3600:
         status, label = "lunch_break", "午间休市"
-    elif clock <= 15 * 60:
+    elif secs <= 15 * 3600:
         status, label = "open", "下午交易"
     else:
         status, label = "closed", "已收盘"
@@ -123,21 +126,34 @@ def market_session(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-def get_realtime_quotes(tickers: list[str] | tuple[str, ...]) -> dict[str, dict[str, Any]]:
+def get_realtime_quotes(
+    tickers: list[str] | tuple[str, ...],
+    *,
+    fresh: bool = False,
+) -> dict[str, dict[str, Any]]:
     """批量读取实时快照，返回 ``{六位代码: quote}``。
 
-    WHY 批量：``stock_zh_a_spot_em`` 一次返回全市场，且有 5 分钟缓存；
-    逐只调用 ``stock_bid_ask_em`` 会触发限流且慢一个数量级。
-
-    WHY 有腾讯兜底：``stock_zh_a_spot_em`` 走东方财富 ``push2`` 域名，
-    该域名是最容易被 IP 限流的接口。腾讯 ``qt.gtimg.cn`` 是完全独立的
-    数据源，东方财富限流期间通常仍然可用，因此作为第二通道。
+    - ``fresh=True``（盘中告警与收盘补 bar）：优先走无 5 分钟缓存的腾讯直连批量快照
+      （50 只/次、秒级延迟），确保盘中告警与 15:01 收盘价不被 300s 东财缓存污染；
+      腾讯缺失或失败时再回退东财。
+    - ``fresh=False``（默认）：优先走东财全市场快照，失败回退腾讯，并如实标注快照抓取时间。
     """
     wanted = {normalize_code(str(item)) for item in (tickers or [])}
     wanted.discard("")
     if not wanted:
         return {}
 
+    if fresh:
+        quotes = _tencent_fallback(sorted(wanted))
+        if len(quotes) == len(wanted):
+            return quotes
+        # 腾讯有缺失时再补东财快照
+        missing_after_tx = [c for c in wanted if c not in quotes]
+    else:
+        quotes = {}
+        missing_after_tx = sorted(wanted)
+
+    from . import akshare_adapter as _adapter
     from .akshare_adapter import get_akshare_spot_snapshot
 
     df = None
@@ -148,21 +164,38 @@ def get_realtime_quotes(tickers: list[str] | tuple[str, ...]) -> dict[str, dict[
         df = None
 
     if df is None or getattr(df, "empty", True):
-        return _tencent_fallback(sorted(wanted))
+        if not fresh:
+            return _tencent_fallback(sorted(wanted))
+        return quotes
 
     code_col = next(
         (column for column in ("代码", "code", "symbol") if column in df.columns),
         None,
     )
     if not code_col:
-        return _tencent_fallback(sorted(wanted))
+        if not fresh:
+            return _tencent_fallback(sorted(wanted))
+        return quotes
 
-    quotes: dict[str, dict[str, Any]] = {}
+    # 使用东财缓存真实抓取时间作为 as_of，避免把 4 分钟前的缓存伪装成当前时刻
+    cache_ts = float((getattr(_adapter, "_SPOT_SNAPSHOT_CACHE", {}) or {}).get("ts") or 0.0)
+    if cache_ts > 0:
+        from tradingagents.timeutil import CN_TZ
+
+        as_of_str = datetime.fromtimestamp(cache_ts, tz=CN_TZ).replace(tzinfo=None).isoformat(timespec="seconds")
+    else:
+        as_of_str = now_cn().replace(tzinfo=None).isoformat(timespec="seconds")
+
+    target_set = set(missing_after_tx)
     for _, row in df.iterrows():
         code = normalize_code(_text(row.get(code_col)))
-        if code not in wanted:
+        if code not in target_set:
             continue
-        quote: dict[str, Any] = {"ticker": code, "as_of": datetime.now().isoformat(timespec="seconds")}
+        quote: dict[str, Any] = {
+            "ticker": code,
+            "as_of": as_of_str,
+            "source": "eastmoney",
+        }
         for column, key in _QUOTE_COLUMNS.items():
             if column in df.columns:
                 quote[key] = _text(row.get(column)) if key == "name" else _num(row.get(column))
@@ -170,9 +203,10 @@ def get_realtime_quotes(tickers: list[str] | tuple[str, ...]) -> dict[str, dict[
 
     # 东方财富快照返回了，但没覆盖到请求的标的（例如全市场快照缺行）：
     # 对缺失的标的再走腾讯补一次，避免"部分空值"。
-    missing = [code for code in wanted if code not in quotes]
-    if missing:
-        quotes.update(_tencent_fallback(sorted(missing)))
+    if not fresh:
+        missing = [code for code in wanted if code not in quotes]
+        if missing:
+            quotes.update(_tencent_fallback(sorted(missing)))
     return quotes
 
 
@@ -189,11 +223,11 @@ def _tencent_fallback(codes: list[str]) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def get_realtime_quote(ticker: str) -> dict[str, Any] | None:
+def get_realtime_quote(ticker: str, *, fresh: bool = False) -> dict[str, Any] | None:
     code = normalize_code(str(ticker or ""))
     if not code:
         return None
-    return get_realtime_quotes([code]).get(code)
+    return get_realtime_quotes([code], fresh=fresh).get(code)
 
 
 def get_intraday_bars(

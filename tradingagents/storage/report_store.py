@@ -103,6 +103,14 @@ def _initialize_schema() -> None:
             conn.execute(
                 "ALTER TABLE reports ADD COLUMN owner TEXT NOT NULL DEFAULT ''"
             )
+        if "archived" not in columns:
+            conn.execute(
+                "ALTER TABLE reports ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
+        if "is_live_call" not in columns:
+            conn.execute(
+                "ALTER TABLE reports ADD COLUMN is_live_call INTEGER NOT NULL DEFAULT 1"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reports_ticker_date "
             "ON reports(ticker, trade_date DESC)"
@@ -120,6 +128,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         meta = json.loads(row["meta_json"] or "{}")
     except Exception:
         meta = {}
+    keys = row.keys()
     return {
         "id": row["id"],
         "ticker": row["ticker"],
@@ -129,7 +138,9 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "reports": reports,
         "meta": meta,
         "source": row["source"],
-        "owner": row["owner"] if "owner" in row.keys() else "",
+        "owner": row["owner"] if "owner" in keys else "",
+        "archived": bool(row["archived"]) if "archived" in keys else False,
+        "is_live_call": bool(row["is_live_call"]) if "is_live_call" in keys else True,
         "created_at": row["created_at"],
     }
 
@@ -145,14 +156,19 @@ def save_report(
     owner: str = "",
 ) -> int:
     init_db()
+    from tradingagents.timeutil import today_cn
+
     now = datetime.now().isoformat(timespec="seconds")
+    today_iso = today_cn().isoformat()
+    # 区分"实时前瞻推荐"（trade_date >= 当天）与"历史回测补跑"（防幸存者/事后美化）
+    is_live_call = 1 if str(trade_date or "")[:10] >= today_iso else 0
     with _connect() as conn:
         cursor = conn.execute(
             """
             INSERT INTO reports
                 (ticker, trade_date, decision, decision_text, reports_json,
-                 meta_json, source, owner, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 meta_json, source, owner, archived, is_live_call, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 ticker,
@@ -163,10 +179,34 @@ def save_report(
                 json.dumps(meta or {}, ensure_ascii=False),
                 source,
                 str(owner or ""),
+                is_live_call,
                 now,
             ),
         )
         return int(cursor.lastrowid)
+
+
+def archive_report(report_id: int, reason: str = "") -> bool:
+    """软归档报告（防篡改历史战绩：保留审计痕迹而非物理删除）。"""
+    init_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT meta_json FROM reports WHERE id = ?", (int(report_id),)
+        ).fetchone()
+        if not row:
+            return False
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+        except Exception:
+            meta = {}
+        meta["archived_at"] = datetime.now().isoformat(timespec="seconds")
+        if reason:
+            meta["archive_reason"] = str(reason)
+        cursor = conn.execute(
+            "UPDATE reports SET archived = 1, meta_json = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), int(report_id)),
+        )
+    return cursor.rowcount > 0
 
 
 def list_reports(

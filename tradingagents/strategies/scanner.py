@@ -142,12 +142,22 @@ def scan_all_strategies(
         "ma5": round(last(ma(close, 5)), 2),
         "ma10": round(last(ma(close, 10)), 2),
         "ma20": round(last(ma(close, 20)), 2),
+        "prev_close": round(float(close.iloc[-2]), 2) if len(close) >= 2 else None,
         "rsi": round(rsi(close), 1),
         "volume_ratio": round(volume_ratio(frame, 20), 2),
         "atr": round(atr(frame), 2),
         "recent_high20": round(float(frame["High"].iloc[-21:].max()), 2),
         "recent_low20": round(float(frame["Low"].iloc[-21:].min()), 2),
     }
+
+    # 行情质量体检：检测 OHLC 不自洽 / 非正价 / 重复日期，供证据门禁拦截脏数据
+    quality: dict | None = None
+    try:
+        from tradingagents.services.data_quality import check_frame
+
+        quality = check_frame(frame)
+    except Exception:  # pragma: no cover
+        quality = None
 
     # 数据溯源：记录这次策略扫描用的行情截止日与启用的策略数
     try:
@@ -187,6 +197,7 @@ def scan_all_strategies(
         },
         "selected_strategies": selected_keys,
         "data_warnings": data_warnings,
+        "data_quality": quality,
         "signals": [
             {**signal.to_dict(), "family": family_of(signal.key),
              "family_label": family_label(family_of(signal.key))}

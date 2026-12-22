@@ -26,15 +26,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import random
+import smtplib
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from email.mime.text import MIMEText
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -50,14 +54,19 @@ DEFAULT_MIN_INTERVAL = 0.0
 _TRANSIENT_BUSINESS_CODES = {
     "wecom": {45009},  # 接口调用超限
     "feishu": {9499},  # 请求过于频繁
+    "dingtalk": {130101},  # 钉钉发送频率超限
     "generic": set(),
 }
 
 _FAILURE_HANDLERS: list[Callable[[dict[str, Any]], None]] = []
 _DEAD_LETTERS: list[dict[str, Any]] = []
 _MAX_DEAD_LETTERS = 50
-# 每个渠道上一次投递的时间戳（用于限流）
+# 每个渠道上一次投递的时间戳（用于限流，加锁保证线程安全）
 _LAST_SENT: dict[str, float] = {}
+_THROTTLE_LOCK = threading.Lock()
+# 内容哈希去重窗口（防止短时间内重复推送完全相同的简报/告警）
+_DEDUP_CACHE: dict[str, float] = {}
+_DEDUP_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ 脱敏
@@ -151,7 +160,7 @@ def parse_business_code(channel: str, body: str) -> tuple[Any, str | None]:
             payload = None
     if not isinstance(payload, dict):
         return None, ("响应不是合法 JSON" if text else "响应为空")
-    if channel == "wecom":
+    if channel in ("wecom", "dingtalk"):
         if "errcode" not in payload:
             return None, "响应缺少 errcode 字段"
         code = payload.get("errcode")
@@ -185,7 +194,7 @@ def _evaluate(
         return False, None, f"HTTP {status}"
 
     code, message = parse_business_code(channel, body)
-    if channel in ("wecom", "feishu"):
+    if channel in ("wecom", "feishu", "dingtalk"):
         if code is None:
             return False, None, message or "响应缺少业务码"
         try:
@@ -243,20 +252,113 @@ def clear_dead_letters() -> None:
     _DEAD_LETTERS.clear()
 
 
+def clear_dedup_cache() -> None:
+    with _DEDUP_LOCK:
+        _DEDUP_CACHE.clear()
+
+
+def _persist_dead_letter(entry: dict[str, Any]) -> None:
+    """将失败投递持久化到 SQLite，重启不丢失且可供 /api/notify/dead-letters 查询。"""
+    try:
+        from tradingagents.storage.report_store import _connect
+
+        with _connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notify_dead_letters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status INTEGER,
+                    code TEXT,
+                    attempts INTEGER,
+                    error TEXT,
+                    failed_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO notify_dead_letters
+                    (channel, title, status, code, attempts, error, failed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(entry.get("channel") or ""),
+                    str(entry.get("title") or "")[:200],
+                    entry.get("status"),
+                    str(entry.get("code") or ""),
+                    int(entry.get("attempts") or 0),
+                    str(entry.get("error") or "")[:500],
+                    str(entry.get("failed_at") or ""),
+                ),
+            )
+    except Exception:
+        logger.debug("持久化通知死信失败", exc_info=True)
+
+
+def list_persisted_dead_letters(limit: int = 50) -> list[dict[str, Any]]:
+    """查询持久化死信记录（重启后依然可见）。"""
+    try:
+        from tradingagents.storage.report_store import _connect
+
+        with _connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notify_dead_letters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status INTEGER,
+                    code TEXT,
+                    attempts INTEGER,
+                    error TEXT,
+                    failed_at TEXT NOT NULL
+                )
+                """
+            )
+            rows = conn.execute(
+                "SELECT * FROM notify_dead_letters ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return list(_DEAD_LETTERS)
+
+
+def _is_duplicate(channel: str, title: str, text: str, window_seconds: float) -> bool:
+    if window_seconds <= 0:
+        return False
+    digest = hashlib.sha1(f"{channel}|{title}|{text}".encode()).hexdigest()[:24]
+    now = time.monotonic()
+    with _DEDUP_LOCK:
+        # 清理过期项
+        expired = [k for k, ts in _DEDUP_CACHE.items() if now - ts > window_seconds]
+        for k in expired:
+            _DEDUP_CACHE.pop(k, None)
+        last = _DEDUP_CACHE.get(digest)
+        if last is not None and (now - last) < window_seconds:
+            return True
+        _DEDUP_CACHE[digest] = now
+    return False
+
+
 def _throttle(channel: str, min_interval: float, sleep: Callable[[float], None]) -> None:
-    """渠道级限流：保证两次投递之间至少间隔 ``min_interval`` 秒。"""
+    """渠道级限流（线程安全）：保证两次投递之间至少间隔 ``min_interval`` 秒。"""
     if min_interval <= 0:
         return
-    now = time.monotonic()
-    last = _LAST_SENT.get(channel)
-    if last is not None:
-        wait = min_interval - (now - last)
-        if wait > 0:
-            try:
-                sleep(wait)
-            except Exception:  # pragma: no cover
-                pass
-    _LAST_SENT[channel] = time.monotonic()
+    wait = 0.0
+    with _THROTTLE_LOCK:
+        now = time.monotonic()
+        last = _LAST_SENT.get(channel)
+        if last is not None:
+            wait = min_interval - (now - last)
+        _LAST_SENT[channel] = now + max(0.0, wait)
+    if wait > 0:
+        try:
+            sleep(wait)
+        except Exception:  # pragma: no cover
+            pass
 
 
 def _record_failure(channel: str, title: str, result: dict[str, Any]) -> None:
@@ -272,6 +374,7 @@ def _record_failure(channel: str, title: str, result: dict[str, Any]) -> None:
     _DEAD_LETTERS.append(entry)
     if len(_DEAD_LETTERS) > _MAX_DEAD_LETTERS:
         del _DEAD_LETTERS[: len(_DEAD_LETTERS) - _MAX_DEAD_LETTERS]
+    _persist_dead_letter(entry)
     logger.error("通知投递失败: %s", entry)
     for handler in list(_FAILURE_HANDLERS):
         try:
@@ -430,11 +533,53 @@ def _channel_payloads(title: str, text: str) -> dict[str, tuple[str, dict[str, A
             "FEISHU_WEBHOOK_URL",
             {"msg_type": "text", "content": {"text": content}},
         ),
+        "dingtalk": (
+            "DINGTALK_WEBHOOK_URL",
+            {"msgtype": "markdown", "markdown": {"title": title, "text": content}},
+        ),
         "generic": (
             "GENERIC_WEBHOOK_URL",
             {"title": title, "text": text},
         ),
     }
+
+
+def _send_smtp(title: str, text: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any] | None:
+    """可选 SMTP 邮件投递（仅在同时配置 SMTP_HOST 与 SMTP_TO 时启用）。"""
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    to_addr = (os.getenv("SMTP_TO") or "").strip()
+    if not host or not to_addr:
+        return None
+    port = _env_int("SMTP_PORT", 465)
+    user = (os.getenv("SMTP_USER") or "").strip()
+    password = (os.getenv("SMTP_PASSWORD") or "").strip()
+    sender = (os.getenv("SMTP_FROM") or user or "alphaagents@localhost").strip()
+    use_ssl = os.getenv("SMTP_SSL", "1").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        msg = MIMEText(text, "plain", "utf-8")
+        msg["Subject"] = title
+        msg["From"] = sender
+        msg["To"] = to_addr
+        recipients = [addr.strip() for addr in to_addr.split(",") if addr.strip()]
+        if use_ssl:
+            with smtplib.SMTP_SSL(host, port, timeout=timeout) as server:
+                if user and password:
+                    server.login(user, password)
+                server.sendmail(sender, recipients, msg.as_string())
+        else:
+            with smtplib.SMTP(host, port, timeout=timeout) as server:
+                if user and password:
+                    server.login(user, password)
+                server.sendmail(sender, recipients, msg.as_string())
+        return {"ok": True, "status": 250, "code": 0, "attempts": 1, "error": None}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": None,
+            "code": None,
+            "attempts": 1,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 def send_notification(
@@ -446,18 +591,23 @@ def send_notification(
     backoff_max: float | None = None,
     jitter: float | None = None,
     timeout: float | None = None,
+    dedup_window: float | None = None,
+    channels: dict[str, str] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[float, float], float] = random.uniform,
 ) -> dict[str, Any]:
     """按配置发送通知，返回每个渠道的发送结果。
 
-    返回结构保持向后兼容：顶层 key 仍然是渠道名（``wecom``/``feishu``/``generic``），
-    没有配置任何渠道时返回 ``{"skipped": ...}``。每个渠道的值包含
-    ``ok`` / ``status`` / ``code`` / ``attempts`` / ``error``，**不包含**原始响应体
-    与 webhook URL。
+    支持企业微信 / 飞书 / 钉钉 / 通用 Webhook / SMTP 邮件，可选按用户传入
+    ``channels`` 覆盖全局环境变量，支持内容哈希时间窗去重。
     """
     results: dict[str, Any] = {}
     min_interval = _env_float("NOTIFY_MIN_INTERVAL_SECONDS", DEFAULT_MIN_INTERVAL)
+    effective_dedup = (
+        float(dedup_window)
+        if dedup_window is not None
+        else _env_float("NOTIFY_DEDUP_WINDOW_SECONDS", 0.0)
+    )
     options = {
         "timeout": (
             timeout
@@ -487,8 +637,19 @@ def send_notification(
     }
 
     for channel, (env_name, payload) in _channel_payloads(title, text).items():
-        url = (os.getenv(env_name) or "").strip()
+        override = (channels or {}).get(channel)
+        url = (override if override is not None else (os.getenv(env_name) or "")).strip()
         if not url:
+            continue
+        if _is_duplicate(channel, title, text, effective_dedup):
+            results[channel] = {
+                "ok": True,
+                "status": 200,
+                "code": 0,
+                "attempts": 0,
+                "deduplicated": True,
+                "error": None,
+            }
             continue
         _throttle(channel, min_interval, sleep)
         result = _post_json(url, payload, channel, **options)
@@ -502,6 +663,12 @@ def send_notification(
                 result.get("status"),
                 result.get("attempts"),
             )
+
+    smtp_res = _send_smtp(title, text, timeout=options["timeout"])
+    if smtp_res is not None:
+        results["email"] = smtp_res
+        if not smtp_res.get("ok"):
+            _record_failure("email", title, smtp_res)
 
     if not results:
         results["skipped"] = "未配置任何通知渠道"
@@ -523,7 +690,7 @@ def build_report_notification(report: dict) -> tuple[str, str]:
     if plain:
         lines = [f"**{plain.get('headline') or f'决策：{decision}'}**", ""]
         if plain.get("action"):
-            lines.append(f"该怎么做：{plain['action']}")
+            lines.append(f"参考应对思路：{plain['action']}")
         for item in (plain.get("do_list") or [])[:3]:
             lines.append(f"- {item}")
         for item in (plain.get("why") or [])[:3]:
@@ -533,6 +700,7 @@ def build_report_notification(report: dict) -> tuple[str, str]:
         original = str(report.get("decision_text", "") or "")
         if original:
             lines.extend(["", "完整报告：", original[:1200]])
+        lines.extend(["", "> 以上内容仅供投研参考，不构成任何投资建议，请注意市场风险。"])
         return title, "\n".join(lines)
 
     text = f"决策：**{decision}**\n\n{report.get('decision_text', '')[:1500]}"

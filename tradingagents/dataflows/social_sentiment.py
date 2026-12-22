@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
-from datetime import datetime
 from typing import Any
 
 import pandas as pd
@@ -23,6 +23,7 @@ from tradingagents.storage import (
     save_social_snapshot,
     social_baseline,
 )
+from tradingagents.timeutil import now_cn
 
 from . import akshare_adapter as adapter
 from .ashare_rules import exchange_of, is_a_share_code, normalize_code
@@ -33,7 +34,10 @@ GUBA_TTL = 300.0
 KEYWORD_TTL = 3600.0
 WEIBO_TTL = 600.0
 XUEQIU_TTL = 600.0
-_CACHE: dict[str, tuple[float, Any]] = {}
+NEGATIVE_TTL = 60.0
+_CACHE_MAX_SIZE = 512
+_CACHE: dict[str, tuple[float, float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
 
 _POSITIVE_WORDS = (
     "利好",
@@ -70,23 +74,51 @@ _NEGATIVE_WORDS = (
 
 
 def clear_social_cache() -> None:
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _cache_get(key: str, ttl: float) -> Any:
-    item = _CACHE.get(key)
-    if item is None:
-        return None
-    timestamp, value = item
-    if time.time() - timestamp > ttl:
-        _CACHE.pop(key, None)
-        return None
+    now = time.time()
+    with _CACHE_LOCK:
+        item = _CACHE.get(key)
+        if item is None:
+            return None
+        timestamp, custom_ttl, value = item
+        effective = min(ttl, custom_ttl) if custom_ttl > 0 else ttl
+        if now - timestamp > effective:
+            _CACHE.pop(key, None)
+            return None
+        return value
+
+
+def _cache_set(key: str, value: Any, ttl: float | None = None) -> Any:
+    now = time.time()
+    is_empty_df = isinstance(value, pd.DataFrame) and value.empty and bool(value.attrs.get("warning"))
+    effective = NEGATIVE_TTL if (is_empty_df and ttl is None) else (ttl or 0.0)
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX_SIZE:
+            oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[
+                : _CACHE_MAX_SIZE // 2
+            ]
+            for old_key, _ in oldest:
+                _CACHE.pop(old_key, None)
+        _CACHE[key] = (now, effective, value)
     return value
 
 
-def _cache_set(key: str, value: Any) -> Any:
-    _CACHE[key] = (time.time(), value)
-    return value
+def _normalize_stock_name(name: str) -> str:
+    """归一股票简称（去空格/全角英数字），提升微博舆情匹配命中率。"""
+    text = str(name or "").strip().replace(" ", "").replace("\u3000", "")
+    # 全角 A-Z/0-9 转半角
+    chars = []
+    for ch in text:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:
+            chars.append(chr(code - 0xFEE0))
+        else:
+            chars.append(ch)
+    return "".join(chars).upper()
 
 
 def _num(value: Any) -> float | None:
@@ -367,7 +399,11 @@ def get_social_sentiment(
         if rates.notna().any():
             market_weibo_avg = round(float(rates.mean()), 4)
         if stock_name:
-            matched = weibo_frame[weibo_frame["name"].astype(str) == stock_name]
+            target_norm = _normalize_stock_name(stock_name)
+            matched = weibo_frame[
+                weibo_frame["name"].astype(str).map(_normalize_stock_name)
+                == target_norm
+            ]
             if not matched.empty:
                 weibo_rate = _num(matched.iloc[0].get("rate"))
 
@@ -379,6 +415,11 @@ def get_social_sentiment(
 
     # 热度分只在有数据的分量上归一，避免"人气榜不可用"被当成"人气为 0"
     # （那是"冷门股"的读数，与"数据缺失"完全不同）。
+    guba_ok = not guba.empty and not guba.attrs.get("warning")
+    kw_ok = not keyword_frame.empty and not keyword_frame.attrs.get("warning")
+    weibo_ok = not weibo_frame.empty and not weibo_frame.attrs.get("warning")
+    data_available = bool(guba_ok or kw_ok or weibo_ok or xueqiu)
+
     heat_parts: list[tuple[float, float]] = []
     if guba_rank is not None and total_ranked:
         heat_parts.append((rank_score, 0.65))
@@ -416,8 +457,8 @@ def get_social_sentiment(
         elif abs(delta) >= 8:
             abnormal = "明显升温" if delta > 0 else "明显降温"
 
-    attention = _attention_label(heat_score)
-    sentiment_label = _sentiment_label(sentiment_score)
+    attention = _attention_label(heat_score) if data_available else "数据不可用"
+    sentiment_label = _sentiment_label(sentiment_score) if data_available else "未知"
     guba_available = bool(guba_rank) or (
         not guba.empty and not guba.attrs.get("warning")
     )
@@ -460,10 +501,11 @@ def get_social_sentiment(
     }
 
     result = {
-        "success": True,
+        "success": data_available,
+        "data_available": data_available,
         "ticker": code,
         "name": stock_name,
-        "as_of": datetime.now().isoformat(timespec="seconds"),
+        "as_of": now_cn().replace(tzinfo=None).isoformat(timespec="seconds"),
         "guba_rank": guba_rank,
         "guba_total": total_ranked,
         "rank_score": round(rank_score, 2),
@@ -537,6 +579,7 @@ def get_social_hot(limit: int = 30) -> dict[str, Any]:
         name = _text(row.get("股票名称"))
         rate = weibo_map.get(name)
         rank_value = _num(row.get("当前排名")) or 0
+        w_score = _weibo_score(rate) if rate is not None else None
         items.append(
             {
                 "rank": int(rank_value),
@@ -545,14 +588,14 @@ def get_social_hot(limit: int = 30) -> dict[str, Any]:
                 "price": _num(row.get("最新价")),
                 "change_pct": _num(row.get("涨跌幅")),
                 "weibo_rate": rate,
-                "sentiment": _sentiment_label(_weibo_score(rate) or 50.0)
-                if rate is not None
+                "sentiment": _sentiment_label(w_score)
+                if w_score is not None
                 else "未知",
             }
         )
     return {
         "success": True,
-        "as_of": datetime.now().isoformat(timespec="seconds"),
+        "as_of": now_cn().replace(tzinfo=None).isoformat(timespec="seconds"),
         "items": items,
         "warnings": [],
     }

@@ -352,6 +352,104 @@ def add_transaction(
     return dict(row) if row else {}
 
 
+def apply_fill_atomic(
+    account_name: str,
+    *,
+    ticker: str,
+    side: str,
+    quantity: float,
+    price: float,
+    fee: float,
+    realized_pnl: float,
+    new_cash: float,
+    new_quantity: float,
+    new_avg_cost: float,
+    name: str = "",
+    sector: str = "",
+    stop_loss: float | None = None,
+    take_profit: float | None = None,
+    note: str = "",
+    trade_date: str = "",
+) -> dict[str, Any]:
+    """在单一 SQLite 事务内原子更新持仓、现金与成交流水，避免崩溃导致账本不一致。"""
+    _init_portfolio()
+    now = _now()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        acc = conn.execute(
+            "SELECT id FROM portfolio_accounts WHERE name = ?", (account_name,)
+        ).fetchone()
+        if not acc:
+            raise ValueError(f"账户不存在：{account_name}")
+        account_id = int(acc["id"])
+
+        if new_quantity <= 0:
+            conn.execute(
+                "DELETE FROM portfolio_positions WHERE account_id = ? AND ticker = ?",
+                (account_id, ticker),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO portfolio_positions
+                    (account_id, ticker, name, sector, quantity, avg_cost,
+                     last_price, stop_loss, take_profit, opened_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, ticker) DO UPDATE SET
+                    name = CASE WHEN excluded.name = '' THEN portfolio_positions.name ELSE excluded.name END,
+                    sector = CASE WHEN excluded.sector = '' THEN portfolio_positions.sector ELSE excluded.sector END,
+                    quantity = excluded.quantity,
+                    avg_cost = excluded.avg_cost,
+                    last_price = excluded.last_price,
+                    stop_loss = excluded.stop_loss,
+                    take_profit = excluded.take_profit,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    account_id,
+                    ticker,
+                    name,
+                    sector,
+                    float(new_quantity),
+                    float(new_avg_cost),
+                    float(price),
+                    stop_loss,
+                    take_profit,
+                    now,
+                    now,
+                ),
+            )
+
+        conn.execute(
+            "UPDATE portfolio_accounts SET cash = ?, updated_at = ? WHERE id = ?",
+            (float(new_cash), now, account_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO portfolio_transactions
+                (account_id, ticker, side, quantity, price, fee,
+                 realized_pnl, note, trade_date, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account_id,
+                ticker,
+                side.upper(),
+                float(abs(quantity)),
+                float(price),
+                float(fee),
+                float(realized_pnl),
+                note,
+                trade_date or now[:10],
+                now,
+            ),
+        )
+        tx_row = conn.execute(
+            "SELECT * FROM portfolio_transactions WHERE id = last_insert_rowid()"
+        ).fetchone()
+    return dict(tx_row) if tx_row else {}
+
+
 def list_transactions(
     account_name: str = "默认账户", limit: int = 200
 ) -> list[dict[str, Any]]:

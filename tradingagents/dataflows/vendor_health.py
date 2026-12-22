@@ -62,6 +62,38 @@ ERROR_COOLDOWN = _env_float("DATA_VENDOR_ERROR_COOLDOWN_SECONDS", 60.0)
 BREAKER_ENABLED = _env_bool("DATA_VENDOR_BREAKER", True)
 
 
+#: 按域名分组的熔断映射（同域名的接口共享 IP 限流桶；不同域名互不误伤）。
+_METHOD_DOMAIN: dict[tuple[str, str], str] = {
+    ("akshare", "get_spot_snapshot"): "em_push2",
+    ("akshare", "get_capital_flow"): "em_push2",
+    ("akshare", "get_screener"): "em_push2",
+    ("akshare", "get_stock_data"): "em_push2his",
+    ("akshare", "get_indicators"): "em_push2his",
+    ("akshare", "get_intraday_bars"): "em_push2his",
+    ("akshare", "get_dragon_tiger"): "em_datacenter",
+    ("akshare", "get_northbound_flow"): "em_datacenter",
+    ("akshare", "get_insider_transactions"): "em_datacenter",
+    ("akshare", "get_announcements"): "em_datacenter",
+    ("akshare", "get_research_consensus"): "em_datacenter",
+    ("akshare", "get_shareholders"): "em_datacenter",
+    ("akshare", "get_news"): "em_news",
+    ("eastmoney_direct", "get_capital_flow"): "em_push2his",
+    ("eastmoney_direct", "get_dragon_tiger"): "em_datacenter",
+}
+
+#: 进程内健康度累计统计（供 /metrics 与可观测性使用）。
+_stats_total: dict[str, int] = {
+    "rate_limited": 0,
+    "timeout": 0,
+    "vendor_error": 0,
+    "success": 0,
+    "skipped_cooldown": 0,
+}
+
+#: 半开探针正在进行中的 key，防止冷却到期瞬间 thundering herd 并发冲击。
+_half_open_probing: set[tuple[str, str]] = set()
+
+
 class _VendorState:
     """单个 (vendor, method) 的熔断状态。"""
 
@@ -81,6 +113,13 @@ def _key(vendor: str, method: str | None) -> tuple[str, str]:
     return (str(vendor or ""), str(method or ""))
 
 
+def _domain_key(vendor: str, method: str | None) -> tuple[str, str] | None:
+    domain = _METHOD_DOMAIN.get((str(vendor or ""), str(method or "")))
+    if not domain:
+        return None
+    return (str(vendor or ""), f"__domain__:{domain}")
+
+
 def _cooldown_for(reason: str) -> float:
     if reason == "rate_limited":
         return RATE_LIMIT_COOLDOWN
@@ -94,27 +133,42 @@ def is_available(vendor: str, method: str | None = None) -> bool:
     if not BREAKER_ENABLED:
         return True
     key = _key(vendor, method)
+    dkey = _domain_key(vendor, method)
     now = time.time()
     with _lock:
-        state = _states.get(key)
-        if state is None:
-            return True
-        if state.until <= now:
-            # 冷却结束：清理状态，恢复（半开）调用
-            _states.pop(key, None)
-            return True
-        return False
+        for check_key in (key, dkey):
+            if check_key is None:
+                continue
+            state = _states.get(check_key)
+            if state is None:
+                continue
+            if state.until <= now:
+                # 冷却结束：允许单探针进入半开恢复，阻止并发惊群
+                if check_key in _half_open_probing:
+                    _stats_total["skipped_cooldown"] += 1
+                    return False
+                _states.pop(check_key, None)
+                _half_open_probing.add(check_key)
+                continue
+            _stats_total["skipped_cooldown"] += 1
+            return False
+        return True
 
 
 def cooldown_remaining(vendor: str, method: str | None = None) -> float:
     """剩余冷却秒数（未熔断返回 0）。"""
     key = _key(vendor, method)
+    dkey = _domain_key(vendor, method)
     now = time.time()
+    remaining = 0.0
     with _lock:
-        state = _states.get(key)
-        if state is None or state.until <= now:
-            return 0.0
-        return round(state.until - now, 1)
+        for check_key in (key, dkey):
+            if check_key is None:
+                continue
+            state = _states.get(check_key)
+            if state is not None and state.until > now:
+                remaining = max(remaining, state.until - now)
+    return round(remaining, 1)
 
 
 def mark_failure(vendor: str, method: str | None, reason: str) -> float:
@@ -128,8 +182,15 @@ def mark_failure(vendor: str, method: str | None, reason: str) -> float:
     if cooldown <= 0:
         return 0.0
     key = _key(vendor, method)
+    dkey = _domain_key(vendor, method)
     now = time.time()
     with _lock:
+        _half_open_probing.discard(key)
+        if dkey is not None:
+            _half_open_probing.discard(dkey)
+        stat_key = reason if reason in _stats_total else "vendor_error"
+        _stats_total[stat_key] = _stats_total.get(stat_key, 0) + 1
+
         state = _states.get(key) or _VendorState()
         # 已有更长冷却时不要缩短
         if state.until > now:
@@ -139,6 +200,15 @@ def mark_failure(vendor: str, method: str | None, reason: str) -> float:
         state.reason = reason
         _states[key] = state
         failures = state.failures
+
+        # 限流按域名联动：同域名其它接口一并进入冷却，避免继续请求延长封禁
+        if reason == "rate_limited" and dkey is not None:
+            dstate = _states.get(dkey) or _VendorState()
+            if dstate.until <= now:
+                dstate.failures += 1
+                dstate.until = now + cooldown
+                dstate.reason = reason
+                _states[dkey] = dstate
     # 预期内的限流用 INFO：这不是故障，只是需要等待。
     # 真正"整条链路都失败"才由路由层打 WARNING。
     if reason == "rate_limited":
@@ -161,16 +231,44 @@ def mark_failure(vendor: str, method: str | None, reason: str) -> float:
 
 
 def mark_success(vendor: str, method: str | None = None) -> None:
-    """记录一次成功，清除该数据项的熔断状态。"""
+    """记录一次成功，清除该数据项及所属域名的熔断状态。"""
     key = _key(vendor, method)
+    dkey = _domain_key(vendor, method)
     with _lock:
         _states.pop(key, None)
+        _half_open_probing.discard(key)
+        if dkey is not None:
+            _states.pop(dkey, None)
+            _half_open_probing.discard(dkey)
+        _stats_total["success"] = _stats_total.get("success", 0) + 1
 
 
 def reset() -> None:
     """清空全部熔断状态（测试用）。"""
     with _lock:
         _states.clear()
+        _half_open_probing.clear()
+
+
+def stats() -> dict[str, Any]:
+    """返回熔断与调用统计，供 Prometheus /metrics 与健康检查展示。"""
+    now = time.time()
+    with _lock:
+        active = sum(
+            1
+            for (vendor, method), state in _states.items()
+            if state.until > now and not method.startswith("__domain__:")
+        )
+        active_domains = sum(
+            1
+            for (vendor, method), state in _states.items()
+            if state.until > now and method.startswith("__domain__:")
+        )
+        return {
+            "active_breakers": active,
+            "active_domain_breakers": active_domains,
+            "totals": dict(_stats_total),
+        }
 
 
 def snapshot() -> dict[str, dict[str, Any]]:
@@ -199,4 +297,5 @@ __all__ = [
     "mark_success",
     "reset",
     "snapshot",
+    "stats",
 ]

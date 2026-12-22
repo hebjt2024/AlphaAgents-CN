@@ -700,10 +700,19 @@ def is_error_result(result) -> tuple[bool, str]:
         return True, REASON_VENDOR_ERROR
     if lowered.startswith("news api temporarily unavailable"):
         return True, REASON_VENDOR_ERROR
-    if "接口不可用" in text:
-        return True, REASON_UNAVAILABLE
-    if "限流" in text or "请求过于频繁" in text:
-        return True, REASON_RATE_LIMITED
+    # 仅在短报错文本（非正常 Markdown/CSV 正文）中检查中文错误词，
+    # 避免新闻正文出现"景区限流""充电桩限流"时被误判为接口限流并触发 5 分钟熔断。
+    is_structured_body = text.startswith("#") or "\n" in text[:200]
+    first_line = text.splitlines()[0] if text else ""
+    if not is_structured_body and len(first_line) <= 160:
+        if "接口不可用" in first_line:
+            return True, REASON_UNAVAILABLE
+        if (
+            "限流" in first_line
+            or "请求过于频繁" in first_line
+            or "访问过于频繁" in first_line
+        ):
+            return True, REASON_RATE_LIMITED
     return False, ""
 
 
@@ -1257,6 +1266,12 @@ def _route_to_vendor_uncached(method: str, *args, **kwargs):
                     last_failure = VendorResult(
                         ok=False, data=result, vendor=vendor, reason=reason
                     )
+                    # [不适用] 表示该标的/区间明确不存在这类数据（例如非 A 股或无龙虎榜），
+                    # 属于确定性业务结论而非数据源故障：立刻终止降级，避免把 1 次请求的
+                    # 直连通道无谓降级到 20 页全市场翻页的 AkShare。
+                    if reason == REASON_NOT_APPLICABLE:
+                        vendor_mark_success(vendor, method)
+                        return result
                     # 只有"限流/超时"才熔断；"没有数据"是标的/区间问题，
                     # 把数据源整体熔断反而是误伤。
                     if reason in (REASON_RATE_LIMITED, REASON_TIMEOUT):

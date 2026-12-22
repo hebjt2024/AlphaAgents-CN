@@ -215,11 +215,31 @@ def create_risk_conservative(llm):
         #   激进"质疑保守" ↔ 保守"质疑激进"
         #   激进"dismantle" ↔ 保守"challenge"
         # ====================================================================
+        from tradingagents.agents.utils.agent_utils import (
+            build_instrument_context,
+        )
+
+        instrument_context = build_instrument_context(
+            state.get("company_of_interest", ""),
+            state.get("analysis_horizon", "medium"),
+        )
+        strategy_brief = str(state.get("strategy_report") or "")[:600]
+        market_brief = str(state.get("market_report") or "")[:500]
+        fundamentals_brief = str(state.get("fundamentals_report") or "")[:500]
+        news_brief = str(state.get("news_report") or "")[:500]
         prompt = f"""你是一名保守风险分析师。你的职责是识别下行风险并主张谨慎行事。请评估提议的交易，论证为何交易员应当降低风险敞口或实施更严格的风险控制。
 
-质疑过度乐观的假设，并强调潜在损失、波动性和最坏情形。直接针对激进方或中性分析师的最新论点，挑战他们的风险偏好。
+质疑过度乐观的假设，并强调潜在损失、波动性、流动性/跌停风险与最坏情形。若辩论历史非空，请直接针对激进方或中性分析师的最新论点挑战其风险偏好；若为并行首轮评估，请独立基于事实材料给出保守风控意见。
 
-要坚定且注重分析，用具体的风险指标和历史先例支撑你的立场。
+严格遵守 A 股交易制度（T+1、涨跌停、不可做空、ST/解禁/减持风险），严禁编造数据，必须基于下方真实事实材料给出风险判断。
+
+{instrument_context}
+
+客观事实锚点（策略/行情/基本面/新闻摘要）：
+- 策略与波动参考：{strategy_brief or '无'}
+- 市场技术面：{market_brief or '无'}
+- 基本面：{fundamentals_brief or '无'}
+- 新闻公告：{news_brief or '无'}
 
 交易员提议的计划：
 {trader_plan}

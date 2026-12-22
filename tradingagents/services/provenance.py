@@ -89,13 +89,27 @@ def _infer_rows(text: str) -> int | None:
 
 
 def _infer_date(text: str) -> str:
-    """推断数据日期（取输出里出现的最新日期）。"""
-    dates = _DATE_RE.findall(text or "")
-    return max(dates) if dates else ""
+    """推断数据日期（排除抓取时间戳头部与未来预测日期，取不晚于今天的最新日期）。"""
+    if not text:
+        return ""
+    from tradingagents.timeutil import today_cn
+
+    today_iso = today_cn().isoformat()
+    filtered_lines = [
+        line
+        for line in text.splitlines()
+        if not line.lstrip().startswith("# Data retrieved on:")
+        and "数据来源：Tavily" not in line
+    ]
+    dates = _DATE_RE.findall("\n".join(filtered_lines))
+    if not dates:
+        return ""
+    not_future = [d for d in dates if d <= today_iso]
+    return max(not_future) if not_future else max(dates)
 
 
 def record_tool_call(name: str, args: dict[str, Any], result: Any) -> None:
-    """记录一次工具调用（工具名、关键参数、数据日期、条数）。"""
+    """记录一次工具调用（工具名、关键参数、数据日期、条数、状态）。"""
     if not is_running():
         return
     text = result if isinstance(result, str) else str(result)
@@ -107,8 +121,27 @@ def record_tool_call(name: str, args: dict[str, Any], result: Any) -> None:
             break
     rows = _infer_rows(text)
     status = "ok"
-    lowered = text[:200].lower()
-    if not text.strip() or "no data" in lowered or "not found" in lowered:
+    head = text.strip()[:260]
+    lowered = head.lower()
+    if not head:
+        status = "empty"
+    elif any(
+        marker in head
+        for marker in (
+            "未获取到 ",
+            "获取失败",
+            "暂时不可用",
+            "工具执行失败",
+            "预取失败",
+            "预取超时",
+            "接口不可用",
+        )
+    ) or lowered.startswith("error"):
+        status = "error"
+    elif any(
+        marker in lowered
+        for marker in ("no data", "not found", "no news", "no macro news", "暂无", "不可用", "[不适用]")
+    ):
         status = "empty"
     record(
         name,

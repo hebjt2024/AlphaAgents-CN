@@ -270,7 +270,7 @@ def create_fundamentals_analyst(llm):
             "`get_research_consensus` 查看机构评级与盈利预测，"
             "`get_shareholder_changes` 查看股东户数与前十大股东。"
             "如果估值分位处于极端区间、排雷出现 danger、近期有大规模解禁，"
-            "或公告出现高影响利空/利好，必须在报告中明确提示。",
+            "或公告出现高影响利空/利好，必须在报告中明确提示。"
         )
         # [英文备份] system_message (en):
         # system_message = (

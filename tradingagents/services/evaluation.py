@@ -49,6 +49,31 @@ logger = logging.getLogger(__name__)
 #: 持有决策的"正确"带宽：|前瞻收益| <= 该值即视为"按兵不动是对的"。
 HOLD_BAND: float = 0.03
 
+#: 估算的 A 股双边交易成本（买佣金 0.03% + 卖佣金 0.03% + 印花税 0.05% + 双边滑点 0.10% ≈ 0.21%）。
+ROUND_TRIP_COST_RATE: float = 0.0021
+
+
+def _is_one_word_limit(
+    row_bar: pd.Series, prev_close: float | None, limit_pct: float = 0.10
+) -> str:
+    """判断次日是否一字涨停（买不进）或一字跌停（卖不出）。"""
+    if prev_close is None or prev_close <= 0:
+        return ""
+    high = row_bar.get("High")
+    low = row_bar.get("Low")
+    open_p = row_bar.get("Open")
+    if any(v is None or pd.isna(v) for v in (high, low, open_p)):
+        return ""
+    high_f, low_f, open_f = float(high), float(low), float(open_p)
+    if abs(high_f - low_f) > 1e-4:
+        return ""
+    chg = open_f / prev_close - 1.0
+    if chg >= limit_pct - 0.005:
+        return "limit_up_locked"
+    if chg <= -(limit_pct - 0.005):
+        return "limit_down_locked"
+    return ""
+
 #: 默认前瞻周期（交易日）。
 DEFAULT_HORIZONS: tuple[int, ...] = (5, 10, 20)
 
@@ -186,6 +211,9 @@ def _normalize_frame(frame: pd.DataFrame) -> pd.DataFrame:
     data["Close"] = pd.to_numeric(data["Close"], errors="coerce")
     if "Open" in data.columns:
         data["Open"] = pd.to_numeric(data["Open"], errors="coerce")
+    for col in ("High", "Low"):
+        if col in data.columns:
+            data[col] = pd.to_numeric(data[col], errors="coerce")
     data = data.dropna(subset=["Date", "Close"])
     data = data[data["Close"] > 0]
     data = data.sort_values("Date").drop_duplicates(subset=["Date"], keep="last")
@@ -351,6 +379,29 @@ def evaluate_decision(
     row["entry_price"] = entry_price
     row["entry_rule"] = entry_rule
 
+    # 检查次日开盘是否一字涨停/跌停（影响 A 股真实可成交性）
+    tradable = True
+    tradability_note = ""
+    if execution_index < len(data):
+        from tradingagents.dataflows.ashare_rules import price_limit_pct
+
+        prev_close_val = float(closes.iloc[signal_index])
+        limit_status = _is_one_word_limit(
+            data.iloc[execution_index],
+            prev_close_val,
+            price_limit_pct(ticker),
+        )
+        if direction == "long" and limit_status == "limit_up_locked":
+            tradable = False
+            tradability_note = "次日一字涨停，买单难以成交"
+            row["notes"].append(tradability_note)
+        elif direction == "short" and limit_status == "limit_down_locked":
+            tradable = False
+            tradability_note = "次日一字跌停，卖单难以成交"
+            row["notes"].append(tradability_note)
+    row["tradable"] = tradable
+    row["tradability_note"] = tradability_note
+
     for horizon in horizons:
         # 离场日与旧口径保持一致（决策日 + horizon 个交易日），只把入场
         # 从"决策日收盘"改为"次日开盘"，从而不改变前瞻窗口的日历定义。
@@ -362,6 +413,7 @@ def evaluate_decision(
                 "exit_date": None,
                 "exit_price": None,
                 "forward_return": None,
+                "net_forward_return": None,
                 "correct": None,
             }
             row["notes"].append(f"{horizon} 个交易日的行情尚未产生")
@@ -369,14 +421,22 @@ def evaluate_decision(
 
         exit_price = float(closes.iloc[exit_index])
         forward_return = exit_price / entry_price - 1.0 if entry_price else None
+        net_return = (
+            forward_return - ROUND_TRIP_COST_RATE
+            if forward_return is not None and direction == "long"
+            else forward_return
+        )
         correct = _judge(direction, forward_return, hold_band)
+        net_correct = _judge(direction, net_return, hold_band)
         row["horizons"][str(horizon)] = {
             "horizon": horizon,
             "available": True,
             "exit_date": dates.iloc[exit_index].date().isoformat(),
             "exit_price": round(exit_price, 4),
             "forward_return": round(forward_return, 6) if forward_return is not None else None,
+            "net_forward_return": round(net_return, 6) if net_return is not None else None,
             "correct": correct,
+            "net_correct": net_correct,
         }
 
     available = [
@@ -474,6 +534,43 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _aggregate_horizon(rows: list[dict[str, Any]], horizon: int) -> dict[str, Any]:
+    """仅按单个前瞻周期 ``horizon`` 聚合命中率与平均收益，避免跨周期串味。"""
+    key = str(horizon)
+    items = [
+        (row.get("horizons") or {}).get(key)
+        for row in rows
+    ]
+    valid = [
+        item
+        for item in items
+        if isinstance(item, dict) and item.get("available")
+    ]
+    count = len(valid)
+    hits = sum(1 for item in valid if item.get("correct") is True)
+    net_hits = sum(1 for item in valid if item.get("net_correct") is True)
+    returns = [
+        float(item["forward_return"])
+        for item in valid
+        if item.get("forward_return") is not None
+    ]
+    net_returns = [
+        float(item["net_forward_return"])
+        for item in valid
+        if item.get("net_forward_return") is not None
+    ]
+    avg_return = sum(returns) / len(returns) if returns else 0.0
+    avg_net_return = sum(net_returns) / len(net_returns) if net_returns else avg_return
+    return {
+        "count": count,
+        "hits": hits,
+        "hit_rate": round(hits / count, 4) if count else 0.0,
+        "net_hit_rate": round(net_hits / count, 4) if count else 0.0,
+        "avg_forward_return": round(avg_return, 6),
+        "avg_net_forward_return": round(avg_net_return, 6),
+    }
+
+
 def build_evaluation_table(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """
     把评估行聚合成一张对齐表。
@@ -527,7 +624,7 @@ def build_evaluation_table(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     horizon_summary: dict[str, Any] = {}
     for horizon in horizons:
         bucket = by_horizon.get(str(horizon), [])
-        summary = _aggregate(bucket)
+        summary = _aggregate_horizon(bucket, horizon)
         horizon_effective = effective_sample_size(rows, horizon)
         summary["effective_sample_size"] = horizon_effective
         summary["sample_insufficient"] = horizon_effective < MIN_EFFECTIVE_SAMPLE
@@ -627,6 +724,9 @@ def record_evaluation_outcomes(
     """
     written = 0
     for row in rows or []:
+        # 跳过尚未产生任何前瞻行情的未到期报告，避免向记忆库写入空结果
+        if int(row.get("available_horizons") or 0) <= 0:
+            continue
         ticker = str(row.get("ticker") or "")
         entry_date = str(row.get("entry_date") or "")
         situation = (situations or {}).get((ticker, entry_date)) or (
@@ -772,3 +872,170 @@ def evaluate_reports(
         summary["memory_written"] = written
 
     return {"rows": rows, "summary": summary}
+
+
+def build_track_record(
+    *,
+    ticker: str | None = None,
+    limit: int = 100,
+    horizons: Sequence[int] = DEFAULT_HORIZONS,
+    owner: str | None = None,
+    include_screener: bool = True,
+    price_loader: Callable[[str, str, str], pd.DataFrame] | None = None,
+    benchmark_frame: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """构建防篡改、分口径的历史推荐战绩（实盘前瞻 vs 历史回测 + 基准超额 + 选股池跟踪）。
+
+    WHY 需要这一层：
+    1. 区分 ``is_live_call``（实时前瞻推荐）与历史回测补跑，防止幸存者偏差与事后美化；
+    2. 同时展示扣费后净收益、沪深 300 基准超额收益与可成交比例；
+    3. 把全市场选股归档（``screener_runs``）纳入统一后验评估。
+    """
+    from tradingagents.storage.report_store import list_reports
+
+    reports = list_reports(ticker=ticker, limit=limit, owner=owner)
+    loader = price_loader or _load_prices
+    eval_res = evaluate_reports(
+        ticker=ticker,
+        limit=limit,
+        horizons=horizons,
+        price_loader=loader,
+        reports=reports,
+        write_memory=False,
+        owner=owner,
+    )
+    rows = eval_res["rows"]
+
+    # 关联每条报告的 is_live_call 与 archived 审计状态
+    report_meta_by_id = {
+        r["id"]: {
+            "is_live_call": bool(r.get("is_live_call", True)),
+            "archived": bool(r.get("archived", False)),
+            "created_at": r.get("created_at", ""),
+        }
+        for r in reports
+        if r.get("id") is not None
+    }
+
+    # 可选加载沪深 300 基准（用于计算超额收益）
+    bench = _normalize_frame(benchmark_frame) if benchmark_frame is not None else pd.DataFrame()
+    if bench.empty and rows:
+        dates_all = [
+            _parse_date(r.get("entry_date")) for r in rows if r.get("entry_date")
+        ]
+        valid_dates = [d for d in dates_all if d is not None]
+        if valid_dates:
+            try:
+                max_h = max(horizons) if horizons else 20
+                bench = _normalize_frame(
+                    loader(
+                        "510300",
+                        (min(valid_dates) - timedelta(days=10)).isoformat(),
+                        (max(valid_dates) + timedelta(days=int(max_h * 1.6) + 30)).isoformat(),
+                    )
+                )
+            except Exception:
+                bench = pd.DataFrame()
+
+    live_rows: list[dict[str, Any]] = []
+    backfill_rows: list[dict[str, Any]] = []
+    tradable_count = 0
+    excess_returns: list[float] = []
+
+    for row in rows:
+        meta_info = report_meta_by_id.get(row.get("report_id")) or {
+            "is_live_call": True,
+            "archived": False,
+        }
+        row["is_live_call"] = meta_info["is_live_call"]
+        row["archived"] = meta_info["archived"]
+        if row.get("tradable", True):
+            tradable_count += 1
+
+        # 计算与基准（沪深300 ETF）的超额收益
+        if not bench.empty and row.get("execution_date"):
+            exec_d = _parse_date(row["execution_date"])
+            if exec_d is not None:
+                b_entry_idx = _entry_index(bench["Date"], exec_d)
+                if b_entry_idx is not None:
+                    b_open = float(
+                        bench["Open"].iloc[b_entry_idx]
+                        if "Open" in bench.columns and pd.notna(bench["Open"].iloc[b_entry_idx])
+                        else bench["Close"].iloc[b_entry_idx]
+                    )
+                    for h_data in (row.get("horizons") or {}).values():
+                        if not h_data.get("available") or not h_data.get("exit_date"):
+                            continue
+                        exit_d = _parse_date(h_data["exit_date"])
+                        b_exit_idx = _entry_index(bench["Date"], exit_d) if exit_d else None
+                        if b_exit_idx is not None and b_open > 0:
+                            b_ret = float(bench["Close"].iloc[b_exit_idx]) / b_open - 1.0
+                            fwd = h_data.get("forward_return")
+                            if fwd is not None:
+                                excess = round(float(fwd) - b_ret, 6)
+                                h_data["benchmark_return"] = round(b_ret, 6)
+                                h_data["excess_return"] = excess
+                                if row.get("direction") == "long":
+                                    excess_returns.append(excess)
+
+        if row["is_live_call"]:
+            live_rows.append(row)
+        else:
+            backfill_rows.append(row)
+
+    # 选股池后验跟踪（最近 5 次归档选股的 Top 5 候选 5/10 日表现）
+    screener_eval: dict[str, Any] = {"runs_checked": 0, "evaluated_picks": 0, "hit_rate": 0.0, "avg_return": 0.0}
+    if include_screener:
+        try:
+            from tradingagents.storage.screener_store import (
+                get_screener_run,
+                list_screener_runs,
+            )
+
+            runs = list_screener_runs(limit=5)
+            pick_rows: list[dict[str, Any]] = []
+            for run_meta in runs:
+                detail = get_screener_run(run_meta["id"])
+                if not detail:
+                    continue
+                as_of = str(detail.get("as_of") or detail.get("created_at") or "")[:10]
+                for pick in (detail.get("items") or [])[:5]:
+                    code = str(pick.get("ticker") or "")
+                    if not code or not as_of:
+                        continue
+                    ev = evaluate_decision(
+                        code,
+                        "BUY",
+                        as_of,
+                        horizons=(5, 10),
+                        price_loader=loader,
+                    )
+                    if ev.get("available_horizons", 0) > 0:
+                        pick_rows.append(ev)
+            agg = _aggregate(pick_rows)
+            screener_eval = {
+                "runs_checked": len(runs),
+                "evaluated_picks": agg["count"],
+                "hit_rate": agg["hit_rate"],
+                "avg_return": agg["avg_forward_return"],
+            }
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "overall": eval_res["summary"],
+        "live_calls": build_evaluation_table(live_rows),
+        "backfills": build_evaluation_table(backfill_rows),
+        "live_count": len(live_rows),
+        "backfill_count": len(backfill_rows),
+        "tradable_ratio": round(tradable_count / len(rows), 4) if rows else 1.0,
+        "avg_excess_return": (
+            round(sum(excess_returns) / len(excess_returns), 6)
+            if excess_returns
+            else None
+        ),
+        "screener_track_record": screener_eval,
+        "rows": rows,
+        "disclaimer": "历史战绩按真实次日开盘价与估算交易成本统计，过往表现不代表未来收益。",
+    }

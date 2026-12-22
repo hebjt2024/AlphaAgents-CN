@@ -68,6 +68,7 @@ from tradingagents.timeutil import CN_TZ
 logger = logging.getLogger(__name__)
 
 _thread: threading.Thread | None = None
+_intraday_thread: threading.Thread | None = None
 _stop_event = threading.Event()
 
 # 调度器状态键（持久化在 scheduler_state 表）
@@ -445,7 +446,7 @@ def _run_portfolio_snapshot_once() -> None:
 
 
 def _run_intraday_alerts_once() -> None:
-    """盘中按价格/涨跌幅/量比/止损止盈检查告警。
+    """盘中按价格/涨跌幅/量比/急拉急跌/封炸板/突发公告/止损止盈检查告警。
 
     默认关闭：只有显式设置 ``SCHEDULE_INTRADAY_ALERTS=1`` 才会在
     9:30-11:30 / 13:00-15:00 每 30 秒检查一次，避免默认产生大量网络请求。
@@ -459,7 +460,10 @@ def _run_intraday_alerts_once() -> None:
         session = market_session()
         if not session.get("is_open"):
             return
-        result = check_alerts(notify=True)
+        if _enabled("SCHEDULE_NEWS_SYNC"):
+            result = check_alerts(notify=True, include_news=True)
+        else:
+            result = check_alerts(notify=True)
         if result.get("triggered"):
             logger.info(
                 "盘中告警触发 %s 条（检查 %s 只标的）",
@@ -468,6 +472,43 @@ def _run_intraday_alerts_once() -> None:
             )
     except Exception:
         logger.exception("盘中告警检查失败")
+
+
+_LAST_NEWS_SYNC_TS = 0.0
+
+
+def _run_news_sync_once(force: bool = False) -> None:
+    """定期采集 7x24 财联社电报与自选/持仓公告入库（默认 5 分钟一次）。"""
+    global _LAST_NEWS_SYNC_TS
+    if not force and not _enabled("SCHEDULE_NEWS_SYNC"):
+        return
+    interval = max(60.0, _env_float("SCHEDULE_NEWS_INTERVAL_SECONDS", 300.0))
+    now_ts = time.monotonic()
+    if not force and _LAST_NEWS_SYNC_TS > 0 and (now_ts - _LAST_NEWS_SYNC_TS) < interval:
+        return
+    try:
+        from tradingagents.services.news_aggregator import (
+            collect_user_tickers,
+            ingest_news_batch,
+        )
+
+        tickers, _ = collect_user_tickers(owner=None)
+        res = ingest_news_batch(
+            tickers=tickers,
+            include_cls=True,
+            include_cctv=False,
+            include_announcements=True,
+            include_stock_news=bool(tickers),
+        )
+        _LAST_NEWS_SYNC_TS = now_ts
+        if res.get("inserted"):
+            logger.info(
+                "7x24 消息同步完成：新增 %s 条，去重 %s 条",
+                res.get("inserted"),
+                res.get("deduplicated"),
+            )
+    except Exception:
+        logger.exception("7x24 消息同步失败")
 
 
 def _run_data_sync_once() -> None:
@@ -738,21 +779,38 @@ def _release_lease(key: str) -> None:
 
 
 def _run_daily_batch_if_due(now: datetime | None = None) -> bool:
-    """检查每日批次是否到点（到点则执行，含补跑）；返回是否执行。"""
+    """检查每日批次是否到点（到点则执行，含补跑与租约自动续期）；返回是否执行。"""
     if not _enabled("SCHEDULE_ENABLED"):
         return False
     from tradingagents.timeutil import CN_TZ
 
-    # 存储的调度时间都是 naive 字符串，这里统一用 naive 中国时间比较，
-    # 避免宿主机是 UTC 时提前/延后 8 小时触发。
-    # 用模块级 ``datetime`` 而不是直接 import，是为了保留测试的 mock 缝。
     reference = now or datetime.now(CN_TZ).replace(tzinfo=None)
     state = _load_batch_state()
     if not _batch_due(reference, state):
         return False
-    if not _acquire_lease(_lease_key()):
+    lease_key = _lease_key()
+    ttl = _lease_ttl()
+    if not _acquire_lease(lease_key, ttl=ttl):
         logger.info("每日批次已被其它进程占用，跳过")
         return False
+
+    # 后台续约线程：长分析批次超过 30 分钟时自动续租，避免被其它进程误抢占
+    lease_done = threading.Event()
+
+    def _lease_heartbeat() -> None:
+        from tradingagents.storage.scheduled_store import renew_lease
+
+        interval = max(10.0, ttl / 3.0)
+        while not lease_done.wait(interval):
+            try:
+                renew_lease(lease_key, _OWNER, ttl_seconds=ttl)
+            except Exception:
+                logger.debug("续约调度租约失败", exc_info=True)
+
+    hb = threading.Thread(
+        target=_lease_heartbeat, name="alphaagents-lease-hb", daemon=True
+    )
+    hb.start()
     try:
         _run_once()
     except Exception:
@@ -760,7 +818,9 @@ def _run_daily_batch_if_due(now: datetime | None = None) -> bool:
         _record_batch_result(reference.strftime("%Y-%m-%d"), ["每日批次执行异常"])
         return True
     finally:
-        _release_lease(_lease_key())
+        lease_done.set()
+        hb.join(timeout=1.0)
+        _release_lease(lease_key)
     return True
 
 
@@ -819,48 +879,71 @@ def _run_scheduled_jobs() -> None:
 # ---------------------------------------------------------------- 主循环
 
 
-def _loop() -> None:
+def _intraday_loop(poll_seconds: float = 30.0) -> None:
+    """独立轻量线程：盘中 30 秒告警与 7x24 快讯同步，绝不被耗时 LLM 分析阻塞。"""
+    interval = max(5.0, float(poll_seconds or 30.0))
+    while not _stop_event.is_set():
+        try:
+            if _enabled("SCHEDULE_ENABLED"):
+                _run_news_sync_once()
+                _run_intraday_alerts_once()
+        except Exception:
+            logger.exception("盘中告警/快讯线程异常")
+        _stop_event.wait(interval)
+
+
+def _loop(poll_seconds: float = 30.0) -> None:
+    interval = max(5.0, float(poll_seconds or 30.0))
     while not _stop_event.is_set():
         try:
             if not _enabled("SCHEDULE_ENABLED"):
-                time.sleep(30)
+                _stop_event.wait(interval)
                 continue
 
-            _run_intraday_alerts_once()
             _run_scheduled_jobs()
             _run_daily_batch_if_due()
         except Exception:
             logger.exception("定时任务循环异常")
-        _stop_event.wait(30)
+        _stop_event.wait(interval)
 
 
 def start_scheduler() -> threading.Thread | None:
-    global _thread
+    global _thread, _intraday_thread
     if _thread and _thread.is_alive():
         return _thread
     _stop_event.clear()
     _thread = threading.Thread(target=_loop, name="alphaagents-scheduler", daemon=True)
     _thread.start()
-    logger.info("定时分析线程已启动")
+    _intraday_thread = threading.Thread(
+        target=_intraday_loop, name="alphaagents-intraday-alerts", daemon=True
+    )
+    _intraday_thread.start()
+    logger.info("定时分析线程与独立盘中告警线程已启动")
     return _thread
 
 
 def stop_scheduler() -> None:
     """停止调度线程（并等待队列里的任务收尾）。"""
     _stop_event.set()
-    thread = _thread
-    if thread is not None and thread.is_alive():
-        thread.join(timeout=5.0)
+    for t in (_thread, _intraday_thread):
+        if t is not None and t.is_alive():
+            t.join(timeout=5.0)
     _stop_queue()
 
 
 def run_scheduler_forever(poll_seconds: float = 30.0) -> None:
     """独立运行调度器（不依赖 WebUI），阻塞直到收到停止信号。"""
-    logger.info("独立调度器已启动")
+    global _intraday_thread
+    logger.info("独立调度器已启动（轮询间隔 %.0fs）", poll_seconds)
+    _intraday_thread = threading.Thread(
+        target=_intraday_loop,
+        args=(poll_seconds,),
+        name="alphaagents-intraday-alerts",
+        daemon=True,
+    )
+    _intraday_thread.start()
     try:
-        # 复用后台线程的轮询逻辑，而不是只等待停止事件；
-        # 此前 --loop 模式实际不会执行任何任务。
-        _loop()
+        _loop(poll_seconds)
     except KeyboardInterrupt:  # pragma: no cover - 交互式中断
         logger.info("收到中断信号，调度器退出")
     finally:
@@ -930,6 +1013,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.once:
+        _run_news_sync_once()
+        _run_intraday_alerts_once()
         _run_scheduled_jobs()
         _run_daily_batch_if_due()
         _stop_queue()

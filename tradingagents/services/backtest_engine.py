@@ -580,7 +580,7 @@ def detect_gaps(frame: pd.DataFrame) -> list[dict[str, Any]]:
 # 撮合核心
 # ---------------------------------------------------------------------------
 def _normalize_signals(signal_series: Sequence[int] | pd.Series, length: int) -> list[int]:
-    """把信号序列规范化为 0/1 列表（1 = 想持有，0 = 想空仓）。"""
+    """把信号序列规范化为 -1/0/1 列表（1 = 买入/持有，0 = 无动作/空仓，-1 = 明确卖出）。"""
     if isinstance(signal_series, pd.Series):
         raw = signal_series.tolist()
     else:
@@ -589,7 +589,8 @@ def _normalize_signals(signal_series: Sequence[int] | pd.Series, length: int) ->
     for index in range(length):
         value = raw[index] if index < len(raw) else 0
         try:
-            signals.append(1 if int(value) > 0 else 0)
+            iv = int(value)
+            signals.append(1 if iv > 0 else (-1 if iv < 0 else 0))
         except (TypeError, ValueError):
             signals.append(0)
     return signals
@@ -660,8 +661,11 @@ def _resolve_exit_price(
             # 只能按（更差的）复牌开盘价成交。
             return open_price, "跳空穿越止损，按复牌开盘价成交"
         if limit_blocked and _at_limit(low_price, limit_down, upward=False):
-            # 盘中触及跌停：止损价无法成交，退化为按开盘价成交。
-            return open_price, "盘中跌停，止损价不可成交"
+            # 盘中触及跌停：若收盘封死跌停则当日无法成交（延后至次日）；
+            # 否则不能乐观按更高的开盘价成交，应按止损价与收盘价的较差一侧成交。
+            if _at_limit(close_price, limit_down, upward=False):
+                return None, "盘中跌停封死，止损价不可成交"
+            return min(stop_price, close_price), "盘中触及跌停，按保守价止损离场"
         return min(stop_price, open_price), "止损离场"
 
     if kind == "target":
@@ -688,6 +692,7 @@ def simulate_trades(
     atr_window: int | None = None,
     atr_values: Sequence[float] | None = None,
     gap_map: dict[int, dict[str, Any]] | None = None,
+    hold_until_exit: bool = False,
 ) -> SimulationResult:
     """事件驱动撮合。
 
@@ -828,6 +833,13 @@ def simulate_trades(
                 )
                 capacity = _fill_capacity(index, at_limit)
                 fill_price = open_price * (1 + cost_model.slippage_rate)
+                # 买入成交价不得超过交易所法定涨停价
+                if (
+                    rules.limit_price_blocked
+                    and limit_up is not None
+                    and fill_price > limit_up
+                ):
+                    fill_price = limit_up
                 fill_qty = (
                     pending_buy_shares
                     if capacity is None
@@ -912,6 +924,13 @@ def simulate_trades(
                 risk_pct = stop_distance / ref_close if ref_close > 0 else 0.0
 
                 fill_price = open_price * (1 + cost_model.slippage_rate)
+                # 买入成交价不得超过交易所法定涨停价
+                if (
+                    rules.limit_price_blocked
+                    and limit_up is not None
+                    and fill_price > limit_up
+                ):
+                    fill_price = limit_up
                 # 仓位：风险预算驱动（与决策卡一致），再受单标的上限约束
                 if rules.risk_per_trade > 0 and risk_pct > 0:
                     position_pct = min(
@@ -963,7 +982,9 @@ def simulate_trades(
                 candidates: list[tuple[str, str]] = []
                 if pending_exit:
                     candidates.append(("open", f"延后离场（{pending_note or '不可成交'}）"))
-                elif desired == 0:
+                elif (hold_until_exit and desired < 0) or (
+                    not hold_until_exit and desired == 0
+                ):
                     candidates.append(("open", "信号反转离场"))
                 if (
                     rules.stop_enabled

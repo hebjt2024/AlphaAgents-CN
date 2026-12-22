@@ -286,30 +286,31 @@ def _to_baostock_code(symbol: str) -> str:
 
 def _latest_report_period(curr_date: str = None) -> tuple[int, int]:
     """
-    根据当前日期推算最近一个已经披露的财报年份/季度。
+    根据当前日期按法定披露截止日推算最近一个已披露财报的年份/季度。
 
-    A 股披露节奏（保守估计）：
-      - 11 月以后：当年三季报已披露
-      - 8 月以后：当年中报已披露
-      - 5 月以后：当年一季报已披露
-      - 其余时间：上一年年报已披露
+    A 股法定披露截止日（与 ashare_rules.report_available_date 保持一致）：
+      - 年报 / 一季报：4 月 30 日
+      - 中报（Q2）：8 月 31 日（8 月期间中报尚未全部披露，仍取 Q1）
+      - 三季报（Q3）：10 月 31 日
     """
+    from tradingagents.timeutil import today_cn
+
     if curr_date:
         try:
-            dt = datetime.strptime(curr_date, "%Y-%m-%d")
+            dt = datetime.strptime(str(curr_date)[:10], "%Y-%m-%d").date()
         except ValueError:
-            dt = datetime.now()
+            dt = today_cn()
     else:
-        dt = datetime.now()
+        dt = today_cn()
 
-    year, month = dt.year, dt.month
-    if month >= 11:
+    year, month, day = dt.year, dt.month, dt.day
+    if month >= 11 or (month == 10 and day >= 31):
         return year, 3
-    if month >= 8:
+    if month >= 9 or (month == 8 and day >= 31):
         return year, 2
-    if month >= 5:
+    if month >= 5 or (month == 4 and day >= 30):
         return year, 1
-    return year - 1, 4
+    return year - 1, 3
 
 
 def _to_baostock_date(date_str: str) -> str:
@@ -363,51 +364,64 @@ def get_baostock_stock(
         import baostock as bs
 
         def _query():
-            # 用全局锁串行化 BaoStock 操作，避免并发 login/logout 导致套接字错乱
+            import socket
+
+            # 用全局锁串行化 BaoStock 操作，避免并发 login/logout 导致套接字错乱；
+            # 同时设置套接字超时，避免网络卡死永久占用全局锁。
             with _bs_lock:
-                lg = _bs_safe_login()
-                if lg.error_code != "0":
-                    raise ConnectionError(f"BaoStock login failed: {lg.error_msg}")
-
+                prev_timeout = socket.getdefaulttimeout()
+                socket.setdefaulttimeout(20.0)
                 try:
-                    rs = bs.query_history_k_data_plus(
-                        bs_code,
-                        "date,open,high,low,close,volume",
-                        start_date=start_date,
-                        end_date=end_date,
-                        frequency="d",
-                        adjustflag="2",  # 前复权
-                    )
-                    if rs.error_code != "0":
-                        raise RuntimeError(f"BaoStock query failed: {rs.error_msg}")
+                    lg = _bs_safe_login()
+                    if lg.error_code != "0":
+                        raise ConnectionError(f"BaoStock login failed: {lg.error_msg}")
 
-                    rows = []
-                    while rs.next():
-                        rows.append(rs.get_row_data())
-
-                    return rows
-                finally:
                     try:
-                        bs.logout()
-                    except Exception:
-                        pass  # logout 失败不阻塞流程
+                        rs = bs.query_history_k_data_plus(
+                            bs_code,
+                            "date,open,high,low,close,volume",
+                            start_date=start_date,
+                            end_date=end_date,
+                            frequency="d",
+                            adjustflag="2",  # 前复权
+                        )
+                        if rs.error_code != "0":
+                            raise RuntimeError(f"BaoStock query failed: {rs.error_msg}")
+
+                        rows = []
+                        while rs.next():
+                            rows.append(rs.get_row_data())
+
+                        return rows
+                    finally:
+                        try:
+                            bs.logout()
+                        except Exception:
+                            pass  # logout 失败不阻塞流程
+                finally:
+                    socket.setdefaulttimeout(prev_timeout)
 
         rows = bs_retry(_query, max_retries=2)
 
         if not rows:
             return f"No data found for symbol '{symbol}' between {start_date} and {end_date}"
 
-        # 构建 CSV 输出
+        from tradingagents.timeutil import now_cn
+
+        # 构建 CSV 输出（BaoStock volume 单位为股，除以 100 统一换算为手，与东财/新浪/腾讯口径一致）
         header = f"# Stock data for {code} from {start_date} to {end_date}\n"
         header += f"# Total records: {len(rows)}\n"
-        header += f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        header += "# Source: BaoStock\n\n"
+        header += f"# Data retrieved on: {now_cn().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        header += "# Source: BaoStock (volume normalized to lots / 手)\n\n"
         header += "Date,Open,High,Low,Close,Volume\n"
 
         csv_lines = []
         for row in rows:
             date, open_p, high, low, close, volume = row
-            csv_lines.append(f"{date},{float(open_p):.2f},{float(high):.2f},{float(low):.2f},{float(close):.2f},{int(float(volume))}")
+            vol_lots = round(float(volume) / 100.0, 2) if volume not in ("", None) else 0.0
+            csv_lines.append(
+                f"{date},{float(open_p):.2f},{float(high):.2f},{float(low):.2f},{float(close):.2f},{vol_lots}"
+            )
 
         return header + "\n".join(csv_lines)
 

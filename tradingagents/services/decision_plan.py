@@ -143,10 +143,15 @@ def build_decision_plan(
             stop_loss = max(high20, close + stop_distance)
             take_profit = max(low20, close - target_distance)
         else:
-            # 买入 / 超配 / 观望：止损在支撑下方，目标取保守（更低）的一侧
+            # 买入 / 超配 / 观望：止损在支撑下方，目标取保守（更低）的一侧；
+            # 若标的处于放量突破/创 20 日新高附近（high20 <= close * (1 + MIN_TARGET_PCT)），
+            # 不再用 high20 压扁目标价，否则盈亏比会直接塌缩为 0。
             support = min(low20, close - stop_distance)
             stop_loss = support - close * STOP_BUFFER_PCT
-            take_profit = min(high20, close + target_distance)
+            if high20 > close * (1 + MIN_TARGET_PCT):
+                take_profit = min(high20, close + target_distance)
+            else:
+                take_profit = close + target_distance
 
         stop_loss = round(stop_loss, 2)
         take_profit = round(take_profit, 2)
@@ -209,6 +214,9 @@ def build_decision_plan(
         "consensus": consensus,
         "conflict": conflict,
         "entry": round(close, 2) if close else 0.0,
+        "prev_close": round(float(price.get("prev_close") or 0), 2)
+        if price.get("prev_close")
+        else None,
         "stop_loss": stop_loss,
         "take_profit": take_profit,
         "risk_reward": risk_reward,

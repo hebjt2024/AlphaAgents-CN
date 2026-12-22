@@ -69,6 +69,36 @@ RULE_TYPES: dict[str, dict[str, Any]] = {
         "unit": "亿元",
         "op": ">=",
     },
+    "change_5m_above": {
+        "label": "5分钟急拉超过",
+        "field": "change_5m",
+        "unit": "%",
+        "op": ">=",
+    },
+    "change_5m_below": {
+        "label": "5分钟急跌超过",
+        "field": "change_5m",
+        "unit": "%",
+        "op": "<=",
+    },
+    "speed_above": {
+        "label": "涨速超过",
+        "field": "speed",
+        "unit": "%/分",
+        "op": ">=",
+    },
+    "limit_up_seal": {
+        "label": "封板涨停",
+        "field": "price",
+        "unit": "元",
+        "op": "limit_up_seal",
+    },
+    "limit_up_open": {
+        "label": "涨停炸板",
+        "field": "price",
+        "unit": "元",
+        "op": "limit_up_open",
+    },
 }
 
 #: 默认冷却时间（分钟）。
@@ -118,12 +148,32 @@ def _evaluate_rule(
     meta = RULE_TYPES.get(str(rule.get("rule_type")))
     if not meta:
         return False, "", "info"
+    op = meta["op"]
+    if op in ("limit_up_seal", "limit_up_open"):
+        from tradingagents.dataflows.ashare_rules import price_limit_pct
+
+        ticker = normalize_code(str(rule.get("ticker") or quote.get("ticker") or ""))
+        name = str(quote.get("name") or rule.get("name") or ticker)
+        price = float(quote.get("price") or 0)
+        high = float(quote.get("high") or price)
+        prev_close = float(quote.get("prev_close") or 0)
+        limit_up = float(quote.get("limit_up_price") or 0)
+        if limit_up <= 0 and prev_close > 0:
+            limit_up = round(prev_close * (1.0 + price_limit_pct(ticker, name)), 2)
+        if price <= 0 or limit_up <= 0:
+            return False, "", "info"
+        if op == "limit_up_seal" and price >= limit_up - 0.01:
+            return True, f"{name} 触及/封住涨停板（现价 {price:.2f} / 涨停价 {limit_up:.2f}）", "warn"
+        if op == "limit_up_open" and high >= limit_up - 0.01 and price < limit_up - 0.01:
+            return True, f"{name} 盘中涨停炸板（最高 {high:.2f}，现价回落至 {price:.2f}）", "danger"
+        return False, "", "info"
+
     value = _rule_value(rule, quote)
     if value is None:
         return False, "", "info"
     threshold = float(rule.get("threshold") or 0)
     triggered = (
-        value >= threshold if meta["op"] == ">=" else value <= threshold
+        value >= threshold if op == ">=" else value <= threshold
     )
     if not triggered:
         return False, "", "info"
@@ -133,7 +183,7 @@ def _evaluate_rule(
         f"{rule.get('name') or rule.get('ticker')} {label} {threshold:g}{unit}"
         f"（当前 {value:g}{unit}）"
     )
-    level = "danger" if "下穿" in label or "跌幅" in label else "warn"
+    level = "danger" if ("下穿" in label or "跌幅" in label or "急跌" in label) else "warn"
     return True, message, level
 
 
@@ -213,15 +263,66 @@ def _notify_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+def _breaking_news_events(
+    tickers: set[str], owner: str = ""
+) -> list[dict[str, Any]]:
+    """检查自选/持仓标的近 2 小时内的高影响未读公告与突发快讯，生成事件告警。"""
+    if not tickers:
+        return []
+    events: list[dict[str, Any]] = []
+    try:
+        from tradingagents.storage.news_store import list_news_events
+        from tradingagents.timeutil import now_cn
+
+        since = (now_cn().replace(tzinfo=None) - timedelta(hours=2)).isoformat(
+            timespec="seconds"
+        )
+        items = list_news_events(
+            tickers=sorted(tickers),
+            impact_level="high",
+            max_authority_tier=2,
+            since=since,
+            unread_only=True,
+            limit=20,
+        )
+        for item in items:
+            matched = [t for t in (item.get("tickers") or []) if t in tickers]
+            if not matched:
+                continue
+            code = matched[0]
+            if _in_cooldown(code, "breaking_announcement", 120):
+                continue
+            sentiment = item.get("sentiment")
+            level = "danger" if sentiment == "negative" else "warn"
+            tag = "利空公告" if sentiment == "negative" else "重要公告/快讯"
+            events.append(
+                {
+                    "ticker": code,
+                    "rule_type": "breaking_announcement",
+                    "level": level,
+                    "message": f"[{tag}] {item.get('title', '')[:90]}",
+                    "price": None,
+                    "change_pct": None,
+                    "payload": {"news_id": item.get("id"), "source": item.get("source_name")},
+                    "owner": owner,
+                }
+            )
+    except Exception:
+        logger.debug("检查突发高影响公告失败", exc_info=True)
+    return events
+
+
 def check_alerts(
     *,
     notify: bool = False,
     tickers: list[str] | None = None,
     include_portfolio: bool = True,
+    include_news: bool = False,
     account: str | None = None,
+    owner: str | None = None,
 ) -> dict[str, Any]:
     """执行一次盘中检查，返回行情快照、触发事件与推送结果。"""
-    rules = list_alert_rules(enabled_only=True)
+    rules = list_alert_rules(enabled_only=True, owner=owner)
     wanted = {
         normalize_code(str(item))
         for item in (tickers or [])
@@ -230,16 +331,21 @@ def check_alerts(
     wanted.update(normalize_code(str(rule.get("ticker") or "")) for rule in rules)
     wanted.discard("")
 
+    resolved_account = account or (f"默认账户@{owner}" if owner else "默认账户")
     if include_portfolio:
         try:
-            for position in list_positions(account or "默认账户"):
+            for position in list_positions(resolved_account):
                 code = normalize_code(str(position.get("ticker") or ""))
                 if code:
                     wanted.add(code)
         except Exception:
             logger.debug("读取组合持仓失败", exc_info=True)
 
-    quotes = get_realtime_quotes(sorted(wanted))
+    # 盘中告警必须读取实时未缓存行情，避免 5 分钟东财缓存造成延迟漏报
+    try:
+        quotes = get_realtime_quotes(sorted(wanted), fresh=True)
+    except TypeError:
+        quotes = get_realtime_quotes(sorted(wanted))
     events: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
@@ -275,11 +381,17 @@ def check_alerts(
                 price=quote.get("price"),
                 change_pct=quote.get("change_pct"),
                 payload={"rule": rule, "quote": quote},
+                owner=str(rule.get("owner") or owner or ""),
             )
         )
 
     if include_portfolio:
-        for item in _portfolio_events(quotes, account=account):
+        for item in _portfolio_events(quotes, account=resolved_account):
+            item["owner"] = str(owner or "")
+            events.append(record_alert_event(**item))
+
+    if include_news:
+        for item in _breaking_news_events(wanted, owner=str(owner or "")):
             events.append(record_alert_event(**item))
 
     notify_result: dict[str, Any] = {"skipped": "未请求推送"}

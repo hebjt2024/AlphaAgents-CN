@@ -4210,6 +4210,92 @@ def jobs_clean(
     )
 
 
+@app.command("news")
+def cli_news(
+    ticker: str = typer.Option("", "--ticker", "-t", help="按股票代码筛选"),
+    sync: bool = typer.Option(False, "--sync", help="先从多源同步最新 7x24 快讯与公告"),
+    limit: int = typer.Option(20, "--limit", "-n", help="显示条数"),
+):
+    """查看或同步持久化 7x24 消息中心。"""
+    from tradingagents.services.news_aggregator import ingest_news_batch
+    from tradingagents.storage.news_store import list_news_events
+
+    if sync:
+        res = ingest_news_batch(tickers=[ticker] if ticker else None)
+        console.print(
+            f"[green]消息同步完成：新增 {res.get('inserted', 0)} 条，去重 {res.get('deduplicated', 0)} 条[/green]"
+        )
+    items = list_news_events(ticker=ticker or None, limit=limit)
+    if not items:
+        console.print("[yellow]消息中心暂无记录，可使用 --sync 同步最新快讯。[/yellow]")
+        return
+    for item in items:
+        console.print(
+            f"[cyan]{item['published_at'][:16]}[/cyan] "
+            f"[T{item['authority_tier']}|{item['source_name']}] "
+            f"{item['title']}"
+        )
+
+
+@app.command("timeline")
+def cli_timeline(
+    days: int = typer.Option(7, "--days", help="回看天数"),
+    limit: int = typer.Option(30, "--limit", "-n", help="最多显示条数"),
+):
+    """查看自选股与持仓的统一事件时间轴。"""
+    from tradingagents.services.news_aggregator import build_unified_timeline
+
+    data = build_unified_timeline(days=days, limit=limit)
+    console.print(
+        f"[bold]统一事件流（近 {days} 天，共 {data['total']} 条，影响持仓 {data['holdings_related_count']} 条）[/bold]"
+    )
+    for item in data["items"]:
+        tag = "[red][持仓][/red] " if item.get("affects_holdings") else ""
+        console.print(
+            f"{str(item.get('published_at', ''))[:16]} {tag}[{item.get('authority_label', '')}] {item.get('title', '')}"
+        )
+
+
+@app.command("verify-rumor")
+def cli_verify_rumor(
+    ticker: str = typer.Argument(..., help="A 股股票代码"),
+    claim: str = typer.Option("", "--claim", "-c", help="待核查的传闻或小作文内容"),
+    live: bool = typer.Option(False, "--live", help="强制在线拉取最新公告"),
+):
+    """多级信源交叉核查 A 股小作文与传闻。"""
+    from tradingagents.services.rumor_verifier import verify_rumor
+
+    res = verify_rumor(ticker, claim=claim, fetch_live=live)
+    console.print(f"[bold]{res.get('label', '')}[/bold]（置信度 {res.get('confidence', 0)}%）")
+    console.print(res.get("summary", ""))
+
+
+@app.command("morning-briefing")
+def cli_morning_briefing():
+    """生成 A 股盘前投研早报。"""
+    from tradingagents.services.daily_briefing import build_morning_briefing
+
+    res = build_morning_briefing()
+    console.print(res.get("markdown", ""))
+
+
+@app.command("track-record")
+def cli_track_record(
+    limit: int = typer.Option(50, "--limit", "-n", help="评估报告条数上限"),
+):
+    """查看分口径历史推荐战绩（实盘前瞻 vs 历史补跑 + 选股池跟踪）。"""
+    from tradingagents.services.evaluation import build_track_record
+
+    res = build_track_record(limit=limit)
+    live = (res.get("live_calls") or {}).get("overall") or {}
+    back = (res.get("backfills") or {}).get("overall") or {}
+    console.print(
+        f"实盘前瞻: {res.get('live_count', 0)} 条 | 命中率 {float(live.get('hit_rate') or 0)*100:.1f}% | "
+        f"历史补跑: {res.get('backfill_count', 0)} 条 | 命中率 {float(back.get('hit_rate') or 0)*100:.1f}%"
+    )
+    console.print(res.get("disclaimer", ""))
+
+
 @app.command()
 def analyze():
     """

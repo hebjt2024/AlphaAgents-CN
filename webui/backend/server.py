@@ -2783,6 +2783,29 @@ async def api_list_briefings(limit: int = 50, offset: int = 0):
     }
 
 
+@api_router.get("/briefings/morning", tags=["简报"], summary="生成 A 股盘前投研早报")
+async def api_morning_briefing(
+    date: str | None = None,
+    account: str | None = None,
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.services.daily_briefing import build_morning_briefing
+
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        resolved_account = _resolve_account(account, user)
+        return await run_in_threadpool(
+            build_morning_briefing,
+            date=date,
+            owner=owner,
+            account=resolved_account,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
 @api_router.get("/briefings/{briefing_id}", tags=["报告"], summary="查询盘后简报详情")
 async def api_get_briefing(briefing_id: int):
     item = await run_in_threadpool(get_briefing, briefing_id)
@@ -3079,19 +3102,25 @@ async def api_scheduler_status():
     summary="查询定时任务列表",
     response_model=ItemListResponse,
 )
-async def api_list_scheduled():
-    items = await run_in_threadpool(list_scheduled_jobs)
+async def api_list_scheduled(user: dict = Depends(current_user)):
+    owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+    items = await run_in_threadpool(list_scheduled_jobs, owner)
     return {"success": True, "items": items}
 
 
 @api_router.post("/scheduled", tags=["任务"], summary="新增定时任务")
-async def api_add_scheduled(request: ScheduledJobRequest):
+async def api_add_scheduled(
+    request: ScheduledJobRequest,
+    user: dict = Depends(current_user),
+):
     try:
+        owner = (user or {}).get("username") or ""
         item = await run_in_threadpool(
             add_scheduled_job,
             request.ticker,
             request.name,
             request.schedule_time,
+            owner,
         )
         return {"success": True, "item": item}
     except ApiError:
@@ -3102,9 +3131,17 @@ async def api_add_scheduled(request: ScheduledJobRequest):
 
 @api_router.patch("/scheduled/{job_id}", tags=["任务"], summary="更新定时任务")
 async def api_update_scheduled(
-    job_id: int, request: ScheduledJobUpdateRequest
+    job_id: int,
+    request: ScheduledJobUpdateRequest,
+    user: dict = Depends(current_user),
 ):
     try:
+        if not _is_admin_user(user):
+            from tradingagents.storage import get_scheduled_job
+
+            existing = await run_in_threadpool(get_scheduled_job, job_id)
+            if existing and str(existing.get("owner") or "") != ((user or {}).get("username") or ""):
+                raise ForbiddenError("无权修改他人的定时任务")
         item = await run_in_threadpool(
             update_scheduled_job,
             job_id,
@@ -3127,7 +3164,16 @@ async def api_update_scheduled(
     summary="删除定时任务",
     response_model=SuccessMessageResponse,
 )
-async def api_delete_scheduled(job_id: int):
+async def api_delete_scheduled(
+    job_id: int,
+    user: dict = Depends(current_user),
+):
+    if not _is_admin_user(user):
+        from tradingagents.storage import get_scheduled_job
+
+        existing = await run_in_threadpool(get_scheduled_job, job_id)
+        if existing and str(existing.get("owner") or "") != ((user or {}).get("username") or ""):
+            raise ForbiddenError("无权删除他人的定时任务")
     removed = await run_in_threadpool(delete_scheduled_job, job_id)
     if not removed:
         return error_payload("定时任务不存在", code="not_found")
@@ -3896,11 +3942,12 @@ async def api_realtime_orderbook(ticker: str):
 
 
 @api_router.get("/alerts/summary", tags=["告警"], summary="查询告警概览")
-async def api_alerts_summary():
+async def api_alerts_summary(user: dict = Depends(current_user)):
     try:
         from tradingagents.storage import alert_summary
 
-        return {"success": True, **await run_in_threadpool(alert_summary)}
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        return {"success": True, **await run_in_threadpool(alert_summary, owner)}
     except ApiError:
         raise
     except Exception as exc:
@@ -3908,13 +3955,14 @@ async def api_alerts_summary():
 
 
 @api_router.get("/alerts/rules", tags=["告警"], summary="查询告警规则")
-async def api_alert_rules():
+async def api_alert_rules(user: dict = Depends(current_user)):
     try:
         from tradingagents.storage import list_alert_rules
 
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
         return {
             "success": True,
-            "items": await run_in_threadpool(list_alert_rules),
+            "items": await run_in_threadpool(list_alert_rules, False, owner=owner),
         }
     except ApiError:
         raise
@@ -3923,7 +3971,10 @@ async def api_alert_rules():
 
 
 @api_router.post("/alerts/rules", tags=["告警"], summary="新增/更新告警规则")
-async def api_add_alert_rule(request: AlertRuleRequest):
+async def api_add_alert_rule(
+    request: AlertRuleRequest,
+    user: dict = Depends(current_user),
+):
     try:
         from tradingagents.dataflows.ashare_rules import normalize_code
         from tradingagents.services.alert_engine import RULE_TYPES
@@ -3934,6 +3985,7 @@ async def api_add_alert_rule(request: AlertRuleRequest):
                 f"不支持的规则类型：{request.rule_type}", code="bad_request"
             )
         ticker = normalize_code(request.ticker) or request.ticker
+        owner = (user or {}).get("username") or ""
         rule = await run_in_threadpool(
             add_alert_rule,
             ticker,
@@ -3943,6 +3995,7 @@ async def api_add_alert_rule(request: AlertRuleRequest):
             cooldown_minutes=request.cooldown_minutes,
             note=request.note,
             enabled=request.enabled,
+            owner=owner,
         )
         return {"success": True, "item": rule}
     except ApiError:
@@ -3952,10 +4005,18 @@ async def api_add_alert_rule(request: AlertRuleRequest):
 
 
 @api_router.patch("/alerts/rules/{rule_id}", tags=["告警"], summary="更新告警规则")
-async def api_update_alert_rule(rule_id: int, request: AlertRuleUpdateRequest):
+async def api_update_alert_rule(
+    rule_id: int,
+    request: AlertRuleUpdateRequest,
+    user: dict = Depends(current_user),
+):
     try:
-        from tradingagents.storage import update_alert_rule
+        from tradingagents.storage import get_alert_rule, update_alert_rule
 
+        if not _is_admin_user(user):
+            existing = await run_in_threadpool(get_alert_rule, rule_id)
+            if existing and str(existing.get("owner") or "") != ((user or {}).get("username") or ""):
+                raise ForbiddenError("无权修改他人的告警规则")
         rule = await run_in_threadpool(
             update_alert_rule,
             rule_id,
@@ -3977,10 +4038,17 @@ async def api_update_alert_rule(rule_id: int, request: AlertRuleUpdateRequest):
 @api_router.delete(
     "/alerts/rules/{rule_id}", tags=["告警"], summary="删除告警规则"
 )
-async def api_delete_alert_rule(rule_id: int):
+async def api_delete_alert_rule(
+    rule_id: int,
+    user: dict = Depends(current_user),
+):
     try:
-        from tradingagents.storage import delete_alert_rule
+        from tradingagents.storage import delete_alert_rule, get_alert_rule
 
+        if not _is_admin_user(user):
+            existing = await run_in_threadpool(get_alert_rule, rule_id)
+            if existing and str(existing.get("owner") or "") != ((user or {}).get("username") or ""):
+                raise ForbiddenError("无权删除他人的告警规则")
         removed = await run_in_threadpool(delete_alert_rule, rule_id)
         return {
             "success": bool(removed),
@@ -3997,15 +4065,18 @@ async def api_alert_events(
     limit: int = 100,
     unacked_only: bool = False,
     ticker: str | None = None,
+    user: dict = Depends(current_user),
 ):
     try:
         from tradingagents.storage import list_alert_events
 
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
         items = await run_in_threadpool(
             list_alert_events,
             max(1, min(int(limit), 1000)),
             unacked_only=bool(unacked_only),
             ticker=ticker,
+            owner=owner,
         )
         return {"success": True, "items": items}
     except ApiError:
@@ -4035,11 +4106,12 @@ async def api_ack_alert_event(event_id: int):
 @api_router.post(
     "/alerts/events/ack-all", tags=["告警"], summary="确认全部告警"
 )
-async def api_ack_all_alert_events():
+async def api_ack_all_alert_events(user: dict = Depends(current_user)):
     try:
         from tradingagents.storage import ack_all_alert_events
 
-        count = await run_in_threadpool(ack_all_alert_events)
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        count = await run_in_threadpool(ack_all_alert_events, owner)
         return {"success": True, "acknowledged": count}
     except ApiError:
         raise
@@ -4048,22 +4120,284 @@ async def api_ack_all_alert_events():
 
 
 @api_router.post("/alerts/check", tags=["告警"], summary="立即检查一次告警")
-async def api_check_alerts(request: AlertCheckRequest):
+async def api_check_alerts(
+    request: AlertCheckRequest,
+    user: dict = Depends(current_user),
+):
     try:
         from tradingagents.services.alert_engine import check_alerts
 
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        account = _resolve_account(request.account, user)
         result = await run_in_threadpool(
             check_alerts,
             notify=request.notify,
             tickers=request.tickers,
             include_portfolio=request.include_portfolio,
-            account=request.account,
+            account=account,
+            owner=owner,
         )
+        # 盘中触发新告警时通过 WebSocket 推送给在线浏览器
+        if result.get("events"):
+            try:
+                broadcast_threadsafe(
+                    {"type": "alert_events", "events": result["events"][:10]}
+                )
+            except Exception:
+                pass
         return {"success": True, **result}
     except ApiError:
         raise
     except Exception as exc:
         return error_payload(safe_exception_message(exc))
+
+
+# ============================================================================
+# P1/P2：7×24 消息中心 / 统一事件流 / 小作文核查 / 产业链图谱 / 战绩 / 盘前早报 API
+# ============================================================================
+
+
+@api_router.get("/news", tags=["消息中心"], summary="查询持久化新闻与公告事件")
+async def api_list_news(
+    ticker: str | None = None,
+    category: str | None = None,
+    source: str | None = None,
+    impact_level: str | None = None,
+    max_authority_tier: int | None = None,
+    q: str | None = None,
+    unread_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+):
+    try:
+        from tradingagents.storage.news_store import list_news_events, news_stats
+
+        items = await run_in_threadpool(
+            list_news_events,
+            ticker=ticker,
+            category=category,
+            source=source,
+            impact_level=impact_level,
+            max_authority_tier=max_authority_tier,
+            q=q,
+            unread_only=unread_only,
+            limit=limit,
+            offset=offset,
+        )
+        st = await run_in_threadpool(news_stats)
+        return {"success": True, "items": items, "stats": st}
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.post("/news/sync", tags=["消息中心"], summary="多源同步 7x24 快讯与公告")
+async def api_sync_news(
+    tickers: str | None = None,
+    include_cls: bool = True,
+    include_cctv: bool = False,
+    include_announcements: bool = True,
+    include_stock_news: bool = True,
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.services.news_aggregator import (
+            collect_user_tickers,
+            ingest_news_batch,
+        )
+
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        if tickers:
+            target = [item.strip() for item in tickers.split(",") if item.strip()]
+        else:
+            target, _ = await run_in_threadpool(collect_user_tickers, owner)
+        res = await run_in_threadpool(
+            ingest_news_batch,
+            tickers=target,
+            include_cls=include_cls,
+            include_cctv=include_cctv,
+            include_announcements=include_announcements,
+            include_stock_news=include_stock_news,
+        )
+        if res.get("inserted"):
+            try:
+                broadcast_threadsafe(
+                    {"type": "news_synced", "inserted": res["inserted"]}
+                )
+            except Exception:
+                pass
+        return res
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.post("/news/{event_id}/read", tags=["消息中心"], summary="标记消息已读")
+async def api_mark_news_read(event_id: int):
+    from tradingagents.storage.news_store import mark_news_read
+
+    ok = await run_in_threadpool(mark_news_read, event_id, True)
+    return {"success": bool(ok)}
+
+
+@api_router.post("/news/read-all", tags=["消息中心"], summary="全部消息标为已读")
+async def api_mark_all_news_read(ticker: str | None = None):
+    from tradingagents.storage.news_store import mark_all_news_read
+
+    count = await run_in_threadpool(mark_all_news_read, ticker)
+    return {"success": True, "marked": count}
+
+
+@api_router.get("/news/stats", tags=["消息中心"], summary="查询消息中心统计与新鲜度")
+async def api_news_stats():
+    from tradingagents.services.news_aggregator import get_news_freshness
+
+    return {"success": True, **(await run_in_threadpool(get_news_freshness))}
+
+
+@api_router.get("/timeline", tags=["消息中心"], summary="自选股与持仓统一事件时间轴")
+async def api_unified_timeline(
+    days: int = 7,
+    limit: int = 80,
+    tickers: str | None = None,
+    include_macro: bool = True,
+    include_alerts: bool = True,
+    only_high_impact: bool = False,
+    account: str | None = None,
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.services.news_aggregator import build_unified_timeline
+
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        resolved_account = _resolve_account(account, user)
+        ticker_list = (
+            [t.strip() for t in tickers.split(",") if t.strip()]
+            if tickers
+            else None
+        )
+        return await run_in_threadpool(
+            build_unified_timeline,
+            owner=owner,
+            account=resolved_account,
+            tickers=ticker_list,
+            days=days,
+            limit=limit,
+            include_macro=include_macro,
+            include_alerts=include_alerts,
+            only_high_impact=only_high_impact,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.get("/rumor/verify", tags=["消息中心"], summary="A 股小作文与传闻多源核查")
+async def api_verify_rumor(
+    ticker: str,
+    claim: str = "",
+    days: int = 30,
+    fetch_live: bool = False,
+):
+    try:
+        from tradingagents.services.rumor_verifier import verify_rumor
+
+        return await run_in_threadpool(
+            verify_rumor,
+            ticker,
+            claim=claim,
+            days=days,
+            fetch_live=fetch_live,
+        )
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.get("/portfolio/news-impact", tags=["组合"], summary="持仓新闻与公告冲击归因")
+async def api_portfolio_news_impact(
+    days: int = 3,
+    limit: int = 20,
+    account: str | None = None,
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.services.sector_graph import portfolio_news_impact_report
+
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        resolved_account = _resolve_account(account, user)
+        return await run_in_threadpool(
+            portfolio_news_impact_report,
+            account=resolved_account,
+            owner=owner,
+            days=days,
+            limit=limit,
+        )
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.get("/sectors/graph", tags=["市场"], summary="行业/概念/产业链上下游图谱")
+async def api_sector_graph(sector: str | None = None, ticker: str | None = None):
+    try:
+        from tradingagents.services.sector_graph import get_sector_graph
+
+        return await run_in_threadpool(get_sector_graph, sector=sector, ticker=ticker)
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.get("/evaluation/track-record", tags=["评估"], summary="防篡改分口径历史推荐战绩")
+async def api_track_record(
+    ticker: str | None = None,
+    limit: int = 100,
+    include_screener: bool = True,
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.services.evaluation import build_track_record
+
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        return await run_in_threadpool(
+            build_track_record,
+            ticker=ticker,
+            limit=limit,
+            owner=owner,
+            include_screener=include_screener,
+        )
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.post("/reports/{report_id}/archive", tags=["报告"], summary="软归档报告（防篡改留痕）")
+async def api_archive_report(
+    report_id: int,
+    reason: str = "",
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.storage.report_store import archive_report
+
+        if not _is_admin_user(user):
+            existing = await run_in_threadpool(get_report, report_id)
+            if existing and str(existing.get("owner") or "") != ((user or {}).get("username") or ""):
+                raise ForbiddenError("无权归档他人的报告")
+        ok = await run_in_threadpool(archive_report, report_id, reason)
+        if not ok:
+            return error_payload("报告不存在", code="not_found")
+        return {"success": True, "message": "已归档（保留审计留痕）"}
+    except ApiError:
+        raise
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.get("/notify/dead-letters", tags=["告警"], summary="查询通知失败死信队列")
+async def api_notify_dead_letters(limit: int = 50):
+    from tradingagents.notify import list_persisted_dead_letters
+
+    items = await run_in_threadpool(list_persisted_dead_letters, limit)
+    return {"success": True, "total": len(items), "items": items}
 
 
 # ============================================================================
@@ -5263,11 +5597,25 @@ async def readyz():
         vendor_cooldowns = snapshot()
     except Exception:  # pragma: no cover - 健康检查不应因附加信息失败
         vendor_cooldowns = {}
+    try:
+        from tradingagents.services.news_aggregator import get_news_freshness
+
+        news_freshness = await run_in_threadpool(get_news_freshness)
+    except Exception:
+        news_freshness = {}
+    try:
+        from tradingagents.notify import get_dead_letters
+
+        notify_dead_letters = len(get_dead_letters())
+    except Exception:
+        notify_dead_letters = 0
     content = {
         "status": "ready" if ready else "not_ready",
         "ready": ready,
         "checks": checks,
         "vendor_cooldowns": vendor_cooldowns,
+        "news_freshness": news_freshness,
+        "notify_dead_letters": notify_dead_letters,
         "version": APP_VERSION,
         "uptime_seconds": round(time.time() - _PROCESS_STARTED_AT, 3),
     }
