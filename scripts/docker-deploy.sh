@@ -4,8 +4,8 @@
 #
 # 用法：
 #   scripts/docker-deploy.sh -B                                   # 本地构建并启动
-#   scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.4
-#   scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.4 -k
+#   scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.6
+#   scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.6 -k
 #
 # 参数：
 #   -B  本地构建（docker compose up -d --build）

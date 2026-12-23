@@ -4,8 +4,8 @@
 #
 # 用法：
 #   docker login ghcr.io                      # 先登录（只需一次）
-#   scripts/docker-push.sh -r ghcr.io/your-name -t 0.7.5
-#   scripts/docker-push.sh -r registry.cn-hangzhou.aliyuncs.com/your-ns -t 0.7.5 -l
+#   scripts/docker-push.sh -r ghcr.io/your-name -t 0.7.6
+#   scripts/docker-push.sh -r registry.cn-hangzhou.aliyuncs.com/your-ns -t 0.7.6 -l
 #
 # 参数：
 #   -r  镜像仓库前缀（必填）

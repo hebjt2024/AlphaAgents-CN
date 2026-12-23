@@ -23,7 +23,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        APP_VERSION: ${APP_VERSION:-0.7.4}
+        APP_VERSION: ${APP_VERSION:-0.7.6}
         VCS_REF: ${VCS_REF:-unknown}
         BUILD_DATE: ${BUILD_DATE:-unknown}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-}

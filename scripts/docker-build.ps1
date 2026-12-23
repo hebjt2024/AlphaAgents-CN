@@ -11,20 +11,20 @@
     - 多架构构建必须配合 -Push（Docker 无法把多架构镜像 load 到本地）。
 
 .EXAMPLE
-    # 本地单架构构建，产出 alphaagents-cn:0.7.4 与 :latest
+    # 本地单架构构建，产出 alphaagents-cn:0.7.6 与 :latest
     pwsh scripts/docker-build.ps1
 
 .EXAMPLE
-    # 发布前已将 pyproject.toml 更新到 0.7.5；国内网络加速 + 指定版本
-    pwsh scripts/docker-build.ps1 -Tag 0.7.5 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
+    # 发布前已将 pyproject.toml 更新到 0.7.6；国内网络加速 + 指定版本
+    pwsh scripts/docker-build.ps1 -Tag 0.7.6 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
 
 .EXAMPLE
-    # 发布前已把 pyproject.toml 更新到 0.7.5；多架构构建并推送
-    pwsh scripts/docker-build.ps1 -Tag 0.7.5 -Registry ghcr.io/your-name -Platforms linux/amd64,linux/arm64 -Push
+    # 发布前已把 pyproject.toml 更新到 0.7.6；多架构构建并推送
+    pwsh scripts/docker-build.ps1 -Tag 0.7.6 -Registry ghcr.io/your-name -Platforms linux/amd64,linux/arm64 -Push
 
 .EXAMPLE
-    # 发布前已把 pyproject.toml 更新到 0.7.5；推到阿里云 ACR（需先 docker login）
-    pwsh scripts/docker-build.ps1 -Tag 0.7.5 -Registry registry.cn-hangzhou.aliyuncs.com/your-ns -Push
+    # 发布前已把 pyproject.toml 更新到 0.7.6；推到阿里云 ACR（需先 docker login）
+    pwsh scripts/docker-build.ps1 -Tag 0.7.6 -Registry registry.cn-hangzhou.aliyuncs.com/your-ns -Push
 
 .EXAMPLE
     # 网络受限：换国内 apt/pip 源
