@@ -1,6 +1,6 @@
 """轻量通知模块。
 
-支持企业微信机器人、飞书机器人和通用 JSON Webhook。
+支持企业微信 / 飞书 / 钉钉机器人、通用 JSON Webhook 与 SMTP 邮件。
 仅使用标准库 urllib，避免额外依赖。
 
 可靠性约定
@@ -17,11 +17,16 @@
 环境变量：
   - ``WECOM_WEBHOOK_URL``
   - ``FEISHU_WEBHOOK_URL``
+  - ``DINGTALK_WEBHOOK_URL``
   - ``GENERIC_WEBHOOK_URL``
+  - ``SMTP_HOST`` / ``SMTP_PORT`` / ``SMTP_USER`` / ``SMTP_PASSWORD``
+  - ``SMTP_FROM`` / ``SMTP_TO`` / ``SMTP_SSL``
   - ``NOTIFY_MAX_ATTEMPTS``（默认 3）
   - ``NOTIFY_BACKOFF_SECONDS``（默认 0.5）
   - ``NOTIFY_BACKOFF_MAX_SECONDS``（默认 8.0）
   - ``NOTIFY_TIMEOUT_SECONDS``（默认 10）
+  - ``NOTIFY_JITTER`` / ``NOTIFY_MIN_INTERVAL_SECONDS``
+  - ``NOTIFY_DEDUP_WINDOW_SECONDS``
 """
 
 from __future__ import annotations

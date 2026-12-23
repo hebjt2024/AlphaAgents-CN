@@ -60,7 +60,7 @@ curl http://127.0.0.1:8000/readyz    # {"status":"ready", ...}
 ### 3.1 本地单架构
 
 ```bash
-docker build -t alphaagents-cn:0.3.0 -t alphaagents-cn:latest .
+docker build -t alphaagents-cn:0.7.4 -t alphaagents-cn:latest .
 ```
 
 用脚本（自动从 `pyproject.toml` 读版本、注入 Git 提交与构建时间）：
@@ -119,25 +119,21 @@ pwsh scripts/docker-build.ps1 -Proxy http://127.0.0.1:7890
 
 ```bash
 bash scripts/docker-build.sh \
-  -r ghcr.io/your-name -a linux/amd64,linux/arm64 -P
+  -t 0.7.5 -r ghcr.io/your-name -a linux/amd64,linux/arm64 -P
 ```
 
-或直接用 buildx：
-
-```bash
-docker buildx create --name alphaagents-builder --driver docker-container --use
-docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  -t ghcr.io/your-name/alphaagents-cn:0.3.0 \
-  --push .
-```
+以上发布命令以新版本 `0.7.5` 为例；执行前需先将 `pyproject.toml` 的版本更新为该值，
+提交干净工作区并执行 `git fetch --tags origin`；构建/推送脚本会检查本地和远端 tag，拒绝复用。
+不要从含有未发布改动的工作区复用已发布标签 `0.7.4`。直接调用 `docker buildx --push` 会绕过这些保护，
+生产发布请使用上面的构建脚本。用 Compose 本地构建时，
+同时通过 `.env` 中的 `APP_VERSION=0.7.5` 覆盖默认值；Dockerfile 会校验镜像版本与包版本一致。
 
 ### 3.4 构建参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `PYTHON_VERSION` | `3.11` | 基础镜像 Python 版本（3.10–3.12 均可） |
-| `APP_VERSION` | `0.0.0` | 写入 OCI 标签 `image.version` |
+| `APP_VERSION` | `0.7.4` | 写入 OCI 标签与 WebUI `/readyz` / OpenAPI 版本 |
 | `VCS_REF` | `unknown` | Git 提交号，写入 `image.revision` |
 | `BUILD_DATE` | `unknown` | 构建时间，写入 `image.created` |
 | `APP_UID` / `APP_GID` | `1000` | 容器内运行用户，Linux 上与宿主机目录属主保持一致 |
@@ -147,9 +143,9 @@ docker buildx build \
 
 ### 3.5 标签规范
 
-- 发布：`<version>`（如 `0.3.0`）、`<major>.<minor>`（`0.3`）、`latest`
-- CI：`sha-<短哈希>`、分支名、PR 号
-- `latest` 只跟随默认分支，避免生产误拉预发布镜像
+- 发布：`<version>`（如 `0.7.4`）与 `latest`
+- 手动构建：`<version>-<分支slug>.<run_number>`
+- `latest` 仅随正式版本 tag 发布更新；手动预发布构建只推送带版本的标签
 
 ---
 
@@ -161,17 +157,17 @@ docker buildx build \
 
 | 触发 | 行为 |
 |---|---|
-| push `main` / `master` | 构建并推送 `latest`、`sha-xxxx`、分支标签 |
-| push tag `v*` | 按语义化版本推送 `1.2.3` / `1.2` / `latest` |
-| PR | 只构建不推送（验证 Dockerfile） |
-| 手动触发 | 可选择是否推送、目标平台 |
+| push tag `v*` | 按语义化版本推送版本标签与 `latest` |
+| 手动触发 | 可选推送与目标平台；非 tag 构建使用 `<version>-<分支slug>.<run_number>`，不更新 `latest` |
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+# 发布时先把 pyproject.toml 的 version 更新为未使用的新版本（例如 0.7.5）
+git tag v0.7.5
+git push origin v0.7.5
 ```
 
-镜像地址：`ghcr.io/<owner>/<repo>:0.3.0`（`owner/repo` 会自动转小写）。
+镜像地址：`ghcr.io/<owner>/<repo>:<version>`（`owner/repo` 会自动转小写）。
+当前已发布示例 `0.7.4` 仅代表对应的已发布版本；工作区中的未发布改动需升级版本并发布新标签。
 
 拉取前如需鉴权：`echo $GITHUB_TOKEN | docker login ghcr.io -u <user> --password-stdin`
 （公开仓库的 public 包可直接匿名拉取）。
@@ -179,9 +175,14 @@ git push origin v0.3.0
 ### 4.2 手动推送
 
 ```bash
-docker login <registry>
-bash scripts/docker-push.sh -r ghcr.io/your-name -t 0.3.0 -l
-pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.3.0 -AlsoLatest
+# 当前工作区改动发布时使用新版本标签（例如 0.7.5），不要覆盖已发布的 0.7.4
+# 构建命令任选一种，先把 pyproject.toml version 更新为 0.7.5
+bash scripts/docker-build.sh -t 0.7.5
+pwsh scripts/docker-build.ps1 -Tag 0.7.5
+# 推送命令任选一种（本地镜像名为 alphaagents-cn:0.7.5）
+docker login ghcr.io
+bash scripts/docker-push.sh -r ghcr.io/your-name -t 0.7.5 -l
+pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.7.5 -AlsoLatest
 ```
 
 ### 4.3 其它仓库
@@ -196,7 +197,8 @@ pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.3.0 -AlsoLatest
 构建时直接指定仓库前缀即可（`-Registry/-r` 或 `IMAGE_REPO`）：
 
 ```bash
-bash scripts/docker-build.sh -r registry.cn-hangzhou.aliyuncs.com/your-ns -P
+# 发布当前工作区改动时先将 pyproject.toml version 更新到新版本（例如 0.7.5）
+bash scripts/docker-build.sh -t 0.7.5 -r registry.cn-hangzhou.aliyuncs.com/your-ns -P
 ```
 
 **同时推多个仓库**（在 `docker.yml` 的 build 步骤里加登录 + 在 metadata 里加 images）：
@@ -247,7 +249,7 @@ mkdir -p /opt/alphaagents && cd /opt/alphaagents
 cp .env.docker.example .env && vi .env      # 填 LLM 密钥，建议设 WEBUI_API_KEY
 
 export IMAGE_REPO=ghcr.io/your-name/alphaagents-cn
-export IMAGE_TAG=0.3.0
+export IMAGE_TAG=0.7.4  # 当前已发布版本；新改动发布后改用新版本标签
 
 docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
@@ -256,8 +258,9 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 或用脚本：
 
 ```bash
-bash scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.3.0
-pwsh scripts/docker-deploy.ps1 -ImageRepo ghcr.io/your-name/alphaagents-cn -ImageTag 0.3.0
+# 当前已发布版本示例；新改动发布后将版本号替换为新标签
+bash scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.4  # 当前已发布版本
+pwsh scripts/docker-deploy.ps1 -ImageRepo ghcr.io/your-name/alphaagents-cn -ImageTag 0.7.4
 ```
 
 ### 6.2 Linux 目录权限（最常见坑）
@@ -396,7 +399,7 @@ docker compose down -v                 # 连具名卷一起删（慎用）
 **升级**：
 
 ```bash
-export IMAGE_TAG=0.4.0
+export IMAGE_TAG=0.7.4  # 当前已发布版本；部署新改动时使用发布后的新标签
 docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```

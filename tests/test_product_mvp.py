@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -26,7 +27,15 @@ class WatchlistTests(unittest.TestCase):
         for suffix in ("", "-wal", "-shm"):
             path = self._db_file + suffix
             if os.path.exists(path):
-                os.unlink(path)
+                for attempt in range(6):
+                    try:
+                        os.unlink(path)
+                        break
+                    except PermissionError:
+                        if attempt == 5:
+                            raise
+                        # Windows AV/indexing can briefly hold a freshly closed SQLite file.
+                        time.sleep(0.1 * (attempt + 1))
 
     def test_add_list_remove(self):
         add_watch("600519", "贵州茅台")

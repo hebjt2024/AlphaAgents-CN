@@ -1,7 +1,7 @@
 # AlphaAgents-CN 功能与 API 说明
 
-> 整理时间：2026-11-12  
-> 适用版本：0.3.0  
+> 整理时间：2026-12-23
+> 适用版本：v0.7.4 基线 + 未发布工作区修复（拟于 v0.7.5 发布）
 > 适用范围：WebUI、CLI、HTTP API、定时任务、通知、数据服务  
 > 说明：本文档不包含任何真实 API Key；示例数据仅用于说明字段结构。
 
@@ -41,8 +41,9 @@ AlphaAgents-CN 是一个面向 A 股的多智能体投研系统，基于 Trading
 - 经典策略扫描、回测与结构化决策
 - 自选股策略预警
 - 市场复盘、行业/概念热度、资金流、板块历史
-- 每日盘后简报与归档
-- WebUI、CLI、HTTP API、定时任务和 Webhook 通知
+- 7x24 消息中心、统一时间轴、谣言核查与产业链/持仓冲击分析
+- 盘前与盘后简报、实盘 track-record、通知死信队列
+- WebUI、CLI、HTTP API、定时任务和多渠道通知
 
 默认分析流程：
 
@@ -99,6 +100,7 @@ AlphaAgents-CN 是一个面向 A 股的多智能体投研系统，基于 Trading
 | 组合绩效 | 每日快照、累计/年化收益、最大回撤、波动率、夏普 | WebUI / API / CLI |
 | 模拟盘 | T+1 批次锁定、涨跌停不可成交、整手、现金冻结、决策卡转委托单；WebUI 委托/撤单/盯市/推进撮合 | WebUI / API |
 | 评估闭环 | 决策与前瞻收益对齐、命中率汇总、有效样本量；WebUI 评估页、CLI、每日自动评估 | WebUI / API / CLI / Scheduler |
+| 实盘 track-record | 区分实时前瞻推荐与历史补跑，记录归档状态、扣费后收益、基准超额及可成交比例 | API / CLI |
 | 反思与记忆 | 分析结束写入角色记忆并落库，下次分析可检索；评估结果可写回记忆 | 图编排 / Scheduler |
 | 可观测性 | token / 成本 / 逐阶段耗时采集与落库；WebUI 设置页展示聚合指标 | API / WebUI / 存储 |
 | 访问鉴权 | 可选 API Key（`WEBUI_API_KEY`）、限流、请求 ID | API |
@@ -112,15 +114,19 @@ AlphaAgents-CN 是一个面向 A 股的多智能体投研系统，基于 Trading
 | 组合风险与再平衡 | 年化波动/回撤/VaR/CVaR/Beta/跟踪误差/集中度/风险贡献、压力测试、等权与风险平价调仓 | WebUI / API / CLI |
 | LLM 可靠性 | 结构化决策 JSON、引用字段、外部数据不可信隔离、注入检测、单次成本/token 预算 | 图编排 / API / WebUI |
 | 多用户与权限 | 登录会话、admin/analyst/viewer、风险确认、审计日志 | WebUI / API / CLI |
-| 自选股预警 | 只保留触发信号，支持手动/定时 Webhook 推送 | WebUI / API / Scheduler |
+| 自选股预警 | 只保留触发信号，支持手动/定时推送到企业微信、飞书、钉钉、通用 Webhook 或邮件 | WebUI / API / Scheduler |
 | 市场复盘 | 指数、情绪、行业/概念热度、资金流、涨停分布 | WebUI / API |
 | 板块历史 | 同花顺行业 1/5/20 日涨跌幅和 60 日走势 | WebUI / API |
 | 每日盘后简报 | 市场复盘 + 自选股预警 + 明日关注 | WebUI / API / Scheduler |
+| 7x24 消息中心 | 多源快讯/公告持久化与去重，已读状态、新鲜度统计及统一事件时间轴 | WebUI / API / Scheduler |
+| 谣言核查 | 对照本地官方公告、权威媒体报道与社媒热度；在线公告查询需显式开启 | API / CLI |
+| 产业链与持仓冲击 | 行业/概念上下游图谱、持仓新闻影响归因 | API / CLI |
+| 盘前简报 | 汇总近 18 小时已入库快讯、自选股新闻与持仓冲击，不主动在线刷新 | API / CLI |
 | 简报归档 | SQLite 按日期归档，报告中心查看/删除 | WebUI / API |
 | 报告中心 | 分析报告和每日简报历史 | WebUI |
 | 定时任务 | 每日分析、预警、复盘、简报 | Scheduler |
 | 定时任务管理 | WebUI/API 添加、暂停、删除每只股票的定时分析 | WebUI / API |
-| 通知 | 企业微信 / 飞书 / 通用 Webhook | Scheduler / WebUI |
+| 通知 | 企业微信 / 飞书 / 钉钉 / 通用 Webhook / SMTP 邮件；最终失败写入死信队列 | Scheduler / WebUI / API |
 | Tavily 搜索 | `search_web` / `search_stock_news` | 新闻/舆情分析师 |
 | 主题与图表 | 浅色/深色主题、ECharts K 线、缩放、全屏 | WebUI |
 | 离线前端资源 | ECharts / marked / DOMPurify 本地化，不依赖 CDN | WebUI |
@@ -234,7 +240,7 @@ https://api.minimax.cn/anthropic
 - 支持手动推送
 - 支持定时推送
 - 无触发信号时不推送，避免噪音
-- Webhook：企业微信 / 飞书 / 通用 JSON Webhook
+- 通知渠道：企业微信 / 飞书 / 钉钉 / 通用 JSON Webhook / SMTP 邮件
 
 ### 3.9 市场复盘与热度
 
@@ -262,7 +268,7 @@ https://api.minimax.cn/anthropic
 - 每日自选股预警
 - 每日市场复盘
 - 每日盘后简报
-- 企业微信 / 飞书 / 通用 Webhook
+- 企业微信 / 飞书 / 钉钉 / 通用 Webhook / SMTP 邮件
 - 交易日判断，非交易日自动跳过
 - `SCHEDULE_BRIEFING=1` 优先合并通知，避免重复推送
 
@@ -479,13 +485,31 @@ WebUI 支持的 provider 默认模型：
 
 ### 5.4 通知
 
-| 环境变量 | 说明 |
-|---|---|
-| `WECOM_WEBHOOK_URL` | 企业微信机器人 |
-| `FEISHU_WEBHOOK_URL` | 飞书机器人 |
-| `GENERIC_WEBHOOK_URL` | 通用 JSON Webhook |
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `WECOM_WEBHOOK_URL` | 空 | 企业微信机器人 |
+| `FEISHU_WEBHOOK_URL` | 空 | 飞书机器人 |
+| `DINGTALK_WEBHOOK_URL` | 空 | 钉钉机器人 |
+| `GENERIC_WEBHOOK_URL` | 空 | 通用 JSON Webhook |
+| `SMTP_HOST` | 空 | SMTP 主机；与 `SMTP_TO` 同时配置后启用邮件 |
+| `SMTP_PORT` | `465` | SMTP 端口 |
+| `SMTP_USER` | 空 | SMTP 登录用户名；可不登录 |
+| `SMTP_PASSWORD` | 空 | SMTP 登录密码；仅在用户名与密码都非空时登录 |
+| `SMTP_FROM` | `SMTP_USER` 或 `alphaagents@localhost` | 邮件发件地址 |
+| `SMTP_TO` | 空 | 收件地址，可用逗号分隔多个地址 |
+| `SMTP_SSL` | `1` | 启用 SSL；设为 `0` 使用普通 SMTP |
+| `NOTIFY_MAX_ATTEMPTS` | `3` | 每个 Webhook 渠道最大投递次数；SMTP 固定一次 |
+| `NOTIFY_BACKOFF_SECONDS` | `0.5` | Webhook 重试退避基数（秒） |
+| `NOTIFY_BACKOFF_MAX_SECONDS` | `8.0` | Webhook 重试退避上限（秒） |
+| `NOTIFY_TIMEOUT_SECONDS` | `10` | 单次网络投递超时（秒）；SMTP 也使用此超时 |
+| `NOTIFY_JITTER` | `0.5` | Webhook 退避随机抖动范围 |
+| `NOTIFY_MIN_INTERVAL_SECONDS` | `0` | Webhook 同一渠道最小投递间隔（秒） |
+| `NOTIFY_DEDUP_WINDOW_SECONDS` | `0` | Webhook 相同内容的去重窗口（秒） |
 
-未配置任何渠道时不会报错，只返回 `skipped`。
+未配置任何渠道时不会报错，只返回 `skipped`。Webhook URL 和 SMTP 密码均为敏感值，
+只应保存在本机 `.env` 或部署密钥管理中，不要提交到版本库。最终失败会写入持久化
+死信队列，可通过 `GET /api/notify/dead-letters` 查询。SMTP 目前不经过 Webhook 的重试、
+节流与去重逻辑。
 
 ### 5.5 性能优化
 
@@ -651,6 +675,8 @@ GET  /api/data/universe?date=2024-01-02&tickers=600519,000001
 | `SCHEDULE_ALERTS` | `1` 推送自选股策略预警 |
 | `SCHEDULE_REVIEW` | `1` 推送市场复盘 |
 | `SCHEDULE_BRIEFING` | `1` 推送合并后的每日简报，优先于上面两项 |
+| `SCHEDULE_NEWS_SYNC` | 默认 `0` 关闭；设为 `1` 启用 7x24 快讯及自选/持仓公告定时采集 |
+| `SCHEDULE_NEWS_INTERVAL_SECONDS` | 默认 `300` 秒；代码下限为 60 秒 |
 
 WebUI 设置页还可以管理 `scheduled_jobs` 中的逐只股票定时分析；这些任务与
 `SCHEDULE_STOCKS` 并存，统一受 `SCHEDULE_ENABLED=1` 控制。
@@ -838,7 +864,7 @@ tradingagents/
 │   ├── job_store.py         # 分析任务 SQLite
 │   ├── scheduled_store.py   # 定时分析任务 SQLite
 │   └── watchlist_store.py   # 自选股 SQLite
-├── notify.py                # 企业微信/飞书/通用 Webhook
+├── notify.py                # 企业微信/飞书/钉钉/通用 Webhook/SMTP 邮件
 ├── scheduler.py             # 定时任务
 ├── default_config.py        # 环境变量默认配置
 └── llm_clients/             # LLM 客户端、鉴权、工厂
@@ -1345,6 +1371,35 @@ Authorization: Bearer <session-token>
 
 > 数据边界：共享报告/自选股/默认组合；组合可用 `account` 参数做逻辑隔离。
 > 完整多租户（每用户独立报告库/自选股/组合）未在本版实现。
+
+### 10.6l 7x24 消息中心、产业链、战绩与通知死信
+
+| 方法 | 路径 | 主要参数 / 说明 |
+|---|---|---|
+| GET | `/api/news` | `ticker`、`category`、`source`、`impact_level`、`max_authority_tier`、`q`、`unread_only`、`limit`、`offset`；查询已入库消息 |
+| POST | `/api/news/sync` | `tickers`、`include_cls`、`include_cctv`、`include_announcements`、`include_stock_news`；主动多源同步并入库 |
+| POST | `/api/news/{event_id}/read` | 标记指定消息已读 |
+| POST | `/api/news/read-all` | 可用 `ticker` 限定范围，批量标记已读 |
+| GET | `/api/news/stats` | 消息总量、各权威等级数量及最新采集时间 |
+| GET | `/api/timeline` | `days=7`、`limit=80`、`tickers`、`include_macro`、`include_alerts`、`only_high_impact`、`account`；合并新闻/公告与告警并标注持仓关联 |
+| GET | `/api/rumor/verify` | 必填 `ticker`；可选 `claim`、`days=30`、`fetch_live=false`；默认只读本地消息库（最多 80 条）；仅 `fetch_live=true` 会额外请求最多 30 条在线公告；有效 claim 无匹配证据且无近期社媒异常时返回 `insufficient_evidence`，过宽 claim 始终返回该 verdict |
+| GET | `/api/portfolio/news-impact` | `days=3`、`limit=20`、`account`；分析已入库新闻公告对当前持仓的影响 |
+| GET | `/api/sectors/graph` | `sector` 或 `ticker`；查询行业/概念与产业链上下游节点 |
+| GET | `/api/briefings/morning` | `date`、`account`；生成盘前投研早报，读取已入库消息，不触发在线采集 |
+| GET | `/api/evaluation/track-record` | `ticker`、`limit=100`、`include_screener=true`；分开呈现实盘前瞻、历史补跑及选股跟踪表现 |
+| GET | `/api/notify/dead-letters` | `limit=50`；查询持久化通知投递失败记录 |
+
+传闻核查最多从本地消息库扫描每个标的、指定时间范围内最新 80 条消息（所有核查模式均受此上限影响）；
+显式传 `fetch_live=true` 时还会额外请求最多 30 条在线公告。`social_rumor_only` 需要 7 天内的
+社媒异常热度证据；`claim` 有可提取关键词，但本地消息库无匹配内容且没有近期社媒异常时，或
+`claim` 过于宽泛、无法提取关键词时，返回 `insufficient_evidence`。未提供 `claim` 时不会针对单条说法
+匹配：系统先读取该标的最新最多 80 条已入库消息，再从中筛选公告/媒体记录；
+超过 80 条时，较旧候选不在此次扫描范围。命中相应记录时仍可能返回官方或媒体相关 verdict；
+没有这些记录且没有社媒异常时返回 `no_active_rumor`。过期、未来或非法日期的社媒快照均不用于代表当前状态。
+
+`GET /api/news`、`GET /api/timeline`、`GET /api/rumor/verify`（默认参数）、
+`GET /api/portfolio/news-impact`、`GET /api/briefings/morning` 均消费本地已入库消息；
+只有消息同步接口或显式开启 `fetch_live=true` 的传闻核查会在线拉取数据。
 
 ### 10.7 鉴权与限流
 
@@ -2564,7 +2619,7 @@ WebUI 点击“开始分析”后会并行请求该接口，把预览展示在�
 
 1. 生成简报
 2. 自动归档（`source=webui`）
-3. 推送到已配置 Webhook
+3. 推送到已配置的 Webhook 渠道或 SMTP 邮件
 
 响应会包含 `briefing_id` 和 `notify`。
 
@@ -2806,6 +2861,21 @@ box_oscillation
 
 同一天重复归档会覆盖旧内容。
 
+### 14.5 盘前简报字段
+
+`GET /api/briefings/morning` 返回：
+
+| 字段 | 说明 |
+|---|---|
+| `type` | 固定为 `morning` |
+| `as_of` / `generated_at` | 简报数据日期 / 生成时间 |
+| `macro_count` | 近 18 小时宏观与 7x24 快讯数量 |
+| `watchlist_news_count` | 自选股相关消息数量 |
+| `portfolio_impact_count` | 命中持仓的新闻影响条数 |
+| `news_digest` | `macro_news`、`watchlist_news`、`portfolio_impact` 等本地消息摘要 |
+| `markdown` | 可复制的完整盘前简报 |
+| `disclaimer` | 投研风险提示 |
+
 ---
 
 ## 15. 定时任务与通知
@@ -2846,7 +2916,12 @@ SCHEDULE_BRIEFING=1
 |---|---|---|
 | 企业微信 | `WECOM_WEBHOOK_URL` | markdown |
 | 飞书 | `FEISHU_WEBHOOK_URL` | text |
+| 钉钉 | `DINGTALK_WEBHOOK_URL` | markdown |
 | 通用 Webhook | `GENERIC_WEBHOOK_URL` | `{title, text}` |
+| SMTP 邮件 | `SMTP_HOST` + `SMTP_TO` | plain text |
+
+Webhook 渠道支持 `NOTIFY_MAX_ATTEMPTS` 重试、退避、抖动、按渠道节流与内容去重；SMTP
+只使用 `NOTIFY_TIMEOUT_SECONDS` 且单次尝试，不经过 Webhook 重试、节流和去重逻辑。
 
 返回示例：
 
@@ -2936,7 +3011,7 @@ node --check <提取后的脚本.js>
 当前测试状态：
 
 ```text
-pytest: 203 passed
+pytest: 以当前检出代码的实际 pytest 报告为准；文档不固定记录测试总数
 ruff: All checks passed
 compileall: OK
 uv lock --check: OK
@@ -2965,6 +3040,8 @@ uv lock --check: OK
 - 定时分析任务 CRUD
 - 股票搜索与涨停池
 - 前端本地静态资源
+- 7x24 消息中心、统一时间轴、谣言核查与产业链/持仓冲击
+- 盘前简报、track-record、通知重试与死信队列
 
 ---
 
@@ -2978,7 +3055,7 @@ uv lock --check: OK
 6. **鉴权默认关闭**：单用户本机模式无需登录；公网部署请设置 `WEBUI_API_KEY` 或 `WEBUI_MULTI_USER=1`，并建议 HTTPS/反向代理。
 7. **LLM 成本与耗时**：深度模式会增加辩论轮次和调用次数。
 8. **MiniMax 地址**：使用 `https://api.minimax.cn/anthropic`，不要使用 `api.minimaxi.cn`。
-9. **通知为空**：未配置 Webhook 时不会报错，只返回 `skipped`。
+9. **通知为空**：未配置任何通知渠道（Webhook 或 SMTP）时不会报错，只返回 `skipped`。
 10. **投资风险**：所有策略、回测、复盘和决策卡仅供研究参考，不构成投资建议。
 11. **任务并发**：当前仍是单分析并发；任务会排队等待 `ANALYSIS_LOCK`，适合单用户/小团队。
 12. **本地行情补洞**：自动补洞只处理请求区间的首尾缺口；内部长期缺口由数据质量检查标记（可能是停牌，也可能是漏抓），确认后可用 `alphaagents sync --force` 重抓。
@@ -3004,6 +3081,7 @@ uv lock --check: OK
 
 | 日期 | 内容 |
 |---|---|
+| 2026-12-23 | 将包与 WebUI 版本元数据对齐已发布 v0.7.4；补齐其已有的 7x24 消息中心、传闻核查、产业链/持仓冲击、盘前简报、track-record、死信队列及钉钉/SMTP 配置与 API。当前工作区另含未发布核查修复（仅显式 `fetch_live=true` 在线取公告、证据不足判定、社媒快照有效期与相关性校验），拟在后续 v0.7.5 发布 |
 | 2026-11-15 | 修复复查发现的问题：账户/自选股/报告/模拟盘 owner 隔离、业务错误 4xx/5xx、异常脱敏、模拟盘前视与死锁、调度重试/--loop、选股因子口径、组合风险权重、提示词注入闭合、宏观历史泄漏等 |
 | 2026-11-15 | 新增多用户/权限/审计：登录会话、admin/analyst/viewer、风险确认、用户管理、写操作审计；CLI `users` / `audit`；默认单用户模式不变 |
 | 2026-11-15 | 新增 LLM 可靠性：结构化决策 JSON、引用/风险标记、外部数据 `<untrusted_data>` 隔离与注入检测、单次成本/token 预算硬约束 |

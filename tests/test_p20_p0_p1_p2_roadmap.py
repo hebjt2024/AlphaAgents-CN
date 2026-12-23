@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 import pandas as pd
@@ -44,6 +45,7 @@ from tradingagents.services.sector_graph import (
 from tradingagents.services.strategy_backtest import _forward_observations
 from tradingagents.storage.news_store import list_news_events, upsert_news_events
 from tradingagents.storage.report_store import archive_report, get_report, save_report
+from tradingagents.timeutil import today_cn
 from webui.backend import server
 
 
@@ -359,6 +361,7 @@ class P1P2FeaturesAndApiTests(TempDbCase):
         from tradingagents.services.portfolio import record_fill
         from tradingagents.storage import add_watch
 
+        recent_date = (today_cn() - timedelta(days=1)).isoformat()
         add_watch("600519", "贵州茅台")
         record_fill("默认账户", "600519", "BUY", 100, 1500.0, sector="白酒")
 
@@ -376,7 +379,7 @@ class P1P2FeaturesAndApiTests(TempDbCase):
                     "sentiment": "positive",
                     "impact_level": "high",
                     "verified_status": "media_reported",
-                    "published_at": "2026-12-22T09:00:00",
+                    "published_at": f"{recent_date}T09:00:00",
                 }
             ]
         )
@@ -393,7 +396,7 @@ class P1P2FeaturesAndApiTests(TempDbCase):
                     "sentiment": "positive",
                     "impact_level": "high",
                     "verified_status": "official",
-                    "published_at": "2026-12-22T09:05:00",
+                    "published_at": f"{recent_date}T09:05:00",
                 }
             ]
         )
@@ -418,10 +421,12 @@ class P1P2FeaturesAndApiTests(TempDbCase):
         self.assertTrue(morning["success"])
         self.assertIn("盘前投研早报", morning["markdown"])
 
-    def test_rumor_verifier_distinguishes_debunked_confirmed_and_rumor(self):
-        # 1) 仅有传闻无官方公告 → social_rumor_only
+    def test_rumor_verifier_distinguishes_insufficient_evidence_and_debunking(self):
+        recent_date = (today_cn() - timedelta(days=1)).isoformat()
+
+        # 1) 没有本地来源证据时不能把用户输入的说法判成社媒传闻
         res_rumor = verify_rumor("600519", claim="听说要分拆上市", fetch_live=False)
-        self.assertEqual(res_rumor["verdict"], "social_rumor_only")
+        self.assertEqual(res_rumor["verdict"], "insufficient_evidence")
 
         # 2) 官方澄清公告入库 → officially_debunked
         upsert_news_events(
@@ -433,7 +438,7 @@ class P1P2FeaturesAndApiTests(TempDbCase):
                     "category": "announcement",
                     "title": "关于网传分拆上市传闻不实的澄清公告",
                     "tickers": ["600519"],
-                    "published_at": "2026-12-22T08:00:00",
+                    "published_at": f"{recent_date}T08:00:00",
                 }
             ]
         )
@@ -467,7 +472,9 @@ class P1P2FeaturesAndApiTests(TempDbCase):
 
     def test_track_record_and_soft_archive_and_api_endpoints(self):
         # 写入一条实盘前瞻报告与一条历史补跑报告
-        rid_live = save_report("600519", "2026-12-22", "BUY", "实盘看多", {}, source="webui")
+        rid_live = save_report(
+            "600519", today_cn().isoformat(), "BUY", "实盘看多", {}, source="webui"
+        )
         rid_back = save_report("600519", "2024-01-05", "BUY", "历史回测", {}, source="backfill")
         self.assertTrue(get_report(rid_live)["is_live_call"])
         self.assertFalse(get_report(rid_back)["is_live_call"])

@@ -230,6 +230,9 @@ logs/
 # Evaluation results
 eval_results/
 
+# Local orchestration / audit artifacts
+.omc/
+
 # 交易日历运行时缓存（可重新生成）
 data/trade_calendar.json
 

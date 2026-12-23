@@ -7,6 +7,8 @@
   SCHEDULE_ALERTS=1         是否同时推送自选股策略预警
   SCHEDULE_REVIEW=1         是否同时推送市场复盘
   SCHEDULE_BRIEFING=1       是否推送合并后的每日盘后简报（优先于上面两项）
+  SCHEDULE_NEWS_SYNC=1      是否定期采集 7x24 快讯与自选/持仓公告
+  SCHEDULE_NEWS_INTERVAL_SECONDS=300  消息同步间隔（秒，最小 60）
   SCHEDULE_MAX_ATTEMPTS=3   每日批次失败后的最大重试次数
   SCHEDULE_RETRY_BASE_SECONDS=60   重试退避基数（指数退避）
   SCHEDULE_RETRY_MAX_SECONDS=3600  重试退避上限

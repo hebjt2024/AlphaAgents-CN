@@ -6,11 +6,11 @@
 #   scripts/docker-build.sh                          # 本地单架构
 #   scripts/docker-build.sh -t 0.3.1                 # 指定标签
 #   scripts/docker-build.sh -p https://pypi.tuna.tsinghua.edu.cn/simple
-#   scripts/docker-build.sh -r ghcr.io/your-name -P \
+#   scripts/docker-build.sh -t 0.7.5 -r ghcr.io/your-name -P \
 #       -a linux/amd64,linux/arm64                   # 多架构并推送
 #
 # 参数：
-#   -t  版本标签（默认读取 pyproject.toml）
+#   -t  版本标签（本地构建默认读取 pyproject.toml；推送时必填）
 #   -r  镜像仓库前缀（例如 ghcr.io/your-name），留空则只打本地镜像名
 #   -n  镜像名（默认 alphaagents-cn）
 #   -a  目标平台（默认 linux/amd64；多平台必须配合 -P）
@@ -27,6 +27,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 TAG=""
+TAG_EXPLICIT=0
+PROJECT_VERSION=""
 REGISTRY=""
 IMAGE_NAME="alphaagents-cn"
 PLATFORMS=""
@@ -43,7 +45,7 @@ usage() {
 
 while getopts "t:r:n:a:p:m:x:PNh" opt; do
   case "$opt" in
-    t) TAG="$OPTARG" ;;
+    t) TAG="$OPTARG"; TAG_EXPLICIT=1 ;;
     r) REGISTRY="$OPTARG" ;;
     n) IMAGE_NAME="$OPTARG" ;;
     a) PLATFORMS="$OPTARG" ;;
@@ -59,10 +61,44 @@ done
 
 step() { printf '\033[36m==> %s\033[0m\n' "$1"; }
 
+if [ "$PUSH" -eq 1 ] && [ "$TAG_EXPLICIT" -eq 0 ]; then
+  echo "错误：推送时必须显式使用 -t 指定新版本标签，避免复用 pyproject.toml 中的已发布版本。" >&2
+  exit 1
+fi
+
 # ---- 版本 / 提交 / 时间 ------------------------------------------------------
+PROJECT_VERSION="$(grep -m1 -E '^version[[:space:]]*=' pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+PROJECT_VERSION="${PROJECT_VERSION:-dev}"
 if [ -z "$TAG" ]; then
-  TAG="$(grep -m1 -E '^version[[:space:]]*=' pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/' || true)"
-  [ -n "$TAG" ] || TAG="dev"
+  TAG="$PROJECT_VERSION"
+fi
+TAG_BASE="${TAG%%-*}"
+if [ "$TAG_BASE" != "$PROJECT_VERSION" ]; then
+  echo "错误：镜像标签 $TAG 与 pyproject.toml 版本 $PROJECT_VERSION 不一致；请先同步版本号再构建。" >&2
+  exit 1
+fi
+RELEASE_TAG="refs/tags/v${TAG}"
+if [ "$PUSH" -eq 1 ]; then
+  if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+    echo "错误：发布前必须提交或移除全部跟踪/未跟踪改动。" >&2
+    exit 1
+  fi
+  if ! git remote get-url origin >/dev/null 2>&1; then
+    echo "错误：发布前必须配置 origin，以检查远端是否已有该版本标签。" >&2
+    exit 1
+  fi
+  if git show-ref --verify --quiet "$RELEASE_TAG"; then
+    echo "错误：本地标签 $RELEASE_TAG 已存在，拒绝重复发布。" >&2
+    exit 1
+  fi
+  REMOTE_TAGS="$(git ls-remote --tags origin "$RELEASE_TAG" "${RELEASE_TAG}^{}")" || {
+    echo "错误：无法检查 origin 上的发布标签；为避免覆盖，取消推送。" >&2
+    exit 1
+  }
+  if [ -n "$REMOTE_TAGS" ]; then
+    echo "错误：远端标签 $RELEASE_TAG 已存在，拒绝覆盖已发布版本。" >&2
+    exit 1
+  fi
 fi
 VCS_REF="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -87,6 +123,14 @@ fi
 
 FULL_IMAGE="$IMAGE_NAME"
 [ -n "$REGISTRY" ] && FULL_IMAGE="${REGISTRY%/}/$IMAGE_NAME"
+PUBLISH_LATEST=0
+if [ "$PUSH" -eq 0 ] || [ "$TAG" = "$PROJECT_VERSION" ]; then
+  PUBLISH_LATEST=1
+fi
+IMAGE_TAGS="$TAG"
+if [ "$PUBLISH_LATEST" -eq 1 ]; then
+  IMAGE_TAGS="$IMAGE_TAGS, latest"
+fi
 
 if [ -z "$PLATFORMS" ]; then
   PLATFORMS="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
@@ -102,7 +146,7 @@ fi
 
 cat <<EOF
 镜像:      $FULL_IMAGE
-标签:      $TAG, latest
+标签:      $IMAGE_TAGS
 平台:      $PLATFORMS
 版本号:    $TAG (rev=$VCS_REF, built=$BUILD_DATE)
 EOF
@@ -124,11 +168,11 @@ BUILD_ARGS=(
   --builder "$BUILDER"
   --platform "$PLATFORMS"
   --tag "${FULL_IMAGE}:${TAG}"
-  --tag "${FULL_IMAGE}:latest"
   --build-arg "APP_VERSION=$TAG"
   --build-arg "VCS_REF=$VCS_REF"
   --build-arg "BUILD_DATE=$BUILD_DATE"
 )
+[ "$PUBLISH_LATEST" -eq 1 ] && BUILD_ARGS+=(--tag "${FULL_IMAGE}:latest")
 [ -n "$PIP_INDEX_URL" ] && BUILD_ARGS+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 [ -n "$APT_MIRROR" ] && BUILD_ARGS+=(--build-arg "APT_MIRROR=$APT_MIRROR")
 if [ -n "$PROXY_URL" ]; then
@@ -151,5 +195,9 @@ if [ "$PUSH" -eq 0 ]; then
   echo "构建完成: $FULL_IMAGE"
   echo "本地验证：docker run --rm -p 8000:8000 --env-file .env ${FULL_IMAGE}:${TAG}"
 else
-  echo "已推送：${FULL_IMAGE}:${TAG} 和 ${FULL_IMAGE}:latest"
+  if [ "$PUBLISH_LATEST" -eq 1 ]; then
+    echo "已推送：${FULL_IMAGE}:${TAG} 和 ${FULL_IMAGE}:latest"
+  else
+    echo "已推送：${FULL_IMAGE}:${TAG}（预发布标签，不更新 latest）"
+  fi
 fi

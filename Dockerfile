@@ -5,7 +5,8 @@
 # 构建：
 #   docker build -t alphaagents-cn:latest .
 #   docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple .
-#   docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/alphaagents-cn:1.0.0 --push .
+#   多架构发布请使用 scripts/docker-build.sh / scripts/docker-build.ps1，
+#   它们会校验版本、工作区状态及远端标签；避免直接 buildx --push 绕过保护。
 #
 # WHY 多阶段：pip 安装 pandas / lxml / akshare 等包需要编译器（build-essential，
 # 约 300MB）。这些工具在运行期完全用不到，留在最终镜像里既臃肿又扩大攻击面。
@@ -15,11 +16,13 @@
 # 容器内以 uid=1000 的 app 用户运行，避免应用被攻破后拿到容器 root。
 # =============================================================================
 ARG PYTHON_VERSION=3.11
+ARG APP_VERSION=0.7.4
 
 # -----------------------------------------------------------------------------
 # 第一阶段：builder —— 安装 Python 依赖（含编译工具）
 # -----------------------------------------------------------------------------
 FROM python:${PYTHON_VERSION}-slim AS builder
+ARG APP_VERSION
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -63,6 +66,13 @@ COPY pyproject.toml requirements.txt README.md NOTICE LICENSE ./
 COPY tradingagents ./tradingagents
 COPY cli ./cli
 RUN mkdir -p webui/frontend/vendor && touch webui/__init__.py
+RUN set -eu; \
+    project_version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -n 1)"; \
+    app_version_base="${APP_VERSION%%-*}"; \
+    if [ "$app_version_base" != "$project_version" ]; then \
+      echo "APP_VERSION $APP_VERSION does not match pyproject.toml version $project_version" >&2; \
+      exit 1; \
+    fi
 
 # 用 BuildKit 缓存挂载：pip 下载缓存不写入镜像层，重复构建更快。
 # PIP_INDEX_URL 直接用 --index-url 传入，不落任何 pip 配置文件。
@@ -80,7 +90,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
 # 构建元信息（由 CI / 脚本传入，写入 OCI 标准标签，便于溯源）
-ARG APP_VERSION=0.0.0
+ARG APP_VERSION
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG APP_UID=1000
@@ -103,6 +113,7 @@ LABEL org.opencontainers.image.title="AlphaAgents-CN" \
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONFAULTHANDLER=1 \
+    APP_VERSION=${APP_VERSION} \
     TZ=Asia/Shanghai \
     LANG=C.UTF-8 \
     PATH="/opt/venv/bin:${PATH}" \

@@ -53,6 +53,7 @@
 | **组合级风控** | 单票 / 行业 / 总仓位上限、单笔风险预算、日内亏损与回撤熔断 —— 全部**代码强制**，不再只是提示词里的一句话 |
 | **模拟盘** | T+1 批次锁定、涨跌停不可成交、整手约束、现金冻结；WebUI 可直接提交委托、撤单、盯市与按历史行情推进撮合；决策卡可转成委托单 |
 | **评估闭环** | 决策与 5/10/20 日前瞻收益自动对齐、命中率与有效样本量；WebUI 评估页、CLI `evaluate`、每日自动评估并写回角色记忆 |
+| **实盘 track-record** | 分离实盘前瞻推荐与历史回测补跑，记录归档审计状态、扣费后收益、基准超额与可成交比例 | API / CLI |
 | **组合绩效** | 每日快照、累计/年化收益、最大回撤、波动率、夏普、行业暴露与风险体检；CLI `portfolio` 可查看或刷新 |
 | **可观测性** | 每次运行的 token 用量、成本估算、逐阶段耗时落库；`/api/runs` 查询，WebUI 设置页展示聚合指标 |
 | **访问鉴权** | 可选 API Key（`WEBUI_API_KEY`）、按 IP 限流、请求 ID 贯穿日志 |
@@ -66,10 +67,14 @@
 | **组合风险与再平衡** | 年化波动、最大回撤、VaR/CVaR、Beta、跟踪误差、集中度、风险贡献；大盘/行业/个股压力测试；等权/风险平价/修复超限的调仓股数 | WebUI / API / CLI |
 | **LLM 可靠性** | 结构化决策 JSON（置信度/论点/引用/风险标记）、外部数据不可信隔离与注入检测、单次成本/token 预算硬约束 | 图编排 / API / 运行指标 |
 | **多用户与权限** | 登录会话、admin / analyst / viewer 角色、风险揭示确认、写操作审计日志；默认单用户模式不受影响 | WebUI / API / CLI |
-| **自选股预警** | 只保留触发策略的标的，支持手动/定时推送到企业微信 / 飞书 / 通用 Webhook |
+| **自选股预警** | 只保留触发策略的标的，支持手动/定时推送到企业微信 / 飞书 / 钉钉 / 通用 Webhook / SMTP 邮件 |
 | **市场复盘** | 指数、涨跌家数、涨跌停、行业/概念热度、行业资金流、涨停行业分布与 Markdown 复盘 |
 | **板块历史** | 同花顺行业 1/5/20 日涨跌幅、成交额与 60 日走势图 |
 | **每日简报** | 复盘 + 自选股预警 + 明日关注，支持定时推送与归档 |
+| **7x24 消息中心** | 持久化多源快讯/公告、跨源去重、已读状态与新鲜度统计；自选股/持仓统一时间轴合并消息和告警 | WebUI / API / Scheduler |
+| **谣言核查与产业链** | 交叉比对本地公告、权威媒体及社媒热度；产业链上下游图谱与持仓新闻影响归因 | API / CLI |
+| **盘前简报** | 汇总近 18 小时宏观快讯、自选股新闻与持仓冲击；读取已入库消息，不会隐式刷新外部数据 | API / CLI |
+| **通知死信** | 记录最终投递失败，支持持久化查询与排障 | API / Metrics |
 | **任务 API** | `job_id`、状态、结果、取消、删除，方便外部自动化轮询 |
 | **定时任务管理** | WebUI/API 添加、暂停、删除每只股票的定时分析 |
 | **股票搜索** | 代码/名称自动补全；涨停池热门股按连板与封板资金排序 |
@@ -338,12 +343,15 @@ POST /api/strategies/walk-forward
 ### 自选股策略预警
 
 “策略扫描 → 触发预警”只保留至少触发一个策略的自选股，并列出触发策略、方向、
-强度和理由；“推送预警”会把同样内容发送到已配置的 Webhook：
+强度和理由；“推送预警”会把同样内容发送到已配置的通知渠道：
 
 ```bash
 WECOM_WEBHOOK_URL=企业微信机器人地址
 FEISHU_WEBHOOK_URL=飞书机器人地址
+DINGTALK_WEBHOOK_URL=钉钉机器人地址
 GENERIC_WEBHOOK_URL=通用 JSON Webhook 地址
+SMTP_HOST=邮件服务器地址
+SMTP_TO=收件地址
 ```
 
 未配置任何渠道时，预警仍会在页面展示，不会报错。
@@ -385,7 +393,7 @@ SCHEDULE_REVIEW=1
 SCHEDULE_TIME=18:00
 ```
 
-每个交易日收盘后生成复盘并发送到已配置的企业微信 / 飞书 / 通用 Webhook；
+每个交易日收盘后生成复盘并发送到已配置的企业微信 / 飞书 / 钉钉 / Webhook / 邮件；
 未配置渠道时只记录日志，不影响其他定时任务。
 
 ### 每日盘后简报
@@ -411,6 +419,60 @@ SCHEDULE_TIME=18:00
 - `GET /api/briefings`
 - `GET /api/briefings/{id}`
 - `DELETE /api/briefings/{id}`
+
+### 7x24 消息中心、产业链与盘前简报
+
+消息中心将财联社快讯、公告及个股新闻归一化后持久化、去重，并可按标的、来源、
+权威等级、影响级别、已读状态和关键词检索。统一时间轴合并自选股/持仓相关消息、
+宏观快讯与盘中告警；持仓影响报告会结合产业链图谱归因上下游关联。
+
+- `GET /api/news`：查询消息（支持 `ticker`、`category`、`source`、`impact_level`、
+  `max_authority_tier`、`q`、`unread_only`、`limit`、`offset`）。
+- `POST /api/news/sync`：手动同步消息；可传 `tickers`、`include_cls`、
+  `include_cctv`、`include_announcements`、`include_stock_news`。
+- `POST /api/news/{event_id}/read`、`POST /api/news/read-all`：标记已读；
+  `GET /api/news/stats`：统计与新鲜度。
+- `GET /api/timeline?days=7&limit=80`：自选股、持仓、宏观消息和告警的统一时间轴。
+- `GET /api/rumor/verify?ticker=600519&claim=...`：传闻核查；默认只读本地消息库，
+  每个标的在指定时间范围内最多检查最新 80 条消息；显式传 `fetch_live=true` 时还会额外请求最多 30 条在线公告。
+  `claim` 提供可提取关键词但没有匹配证据且没有近期社媒异常时，或传入的说法过于宽泛时，
+  会返回 `insufficient_evidence`，不会仅凭通用词或用户输入把内容判为社媒传闻；
+  超过 7 天或日期无效的社媒快照不用于判定当前热度异常。未传 `claim` 时按标的近期消息整体检查：
+  先读取最多 80 条最新消息，再从中筛选公告/媒体记录，而不是针对单条说法匹配。
+- `GET /api/sectors/graph?ticker=600519`：产业链/行业图谱；
+  `GET /api/portfolio/news-impact?days=3`：持仓新闻冲击归因。
+- `GET /api/briefings/morning`：盘前早报，聚合已入库近 18 小时消息，不主动联网。
+
+7x24 消息后台采集默认关闭，需要显式配置 `SCHEDULE_ENABLED=1` 与
+`SCHEDULE_NEWS_SYNC=1`；`SCHEDULE_NEWS_INTERVAL_SECONDS` 默认 300 秒（最小 60 秒）。
+
+历史推荐战绩使用 `GET /api/evaluation/track-record?limit=100`，区分实时前瞻与历史
+补跑记录，不把回测补跑冒充实盘表现。
+
+### 通知渠道与死信队列
+
+除企业微信、飞书和通用 Webhook 外，也支持钉钉机器人及 SMTP 邮件：
+
+```bash
+DINGTALK_WEBHOOK_URL=
+SMTP_HOST=
+SMTP_PORT=465
+SMTP_USER=
+SMTP_PASSWORD=
+SMTP_FROM=
+SMTP_TO=
+SMTP_SSL=1
+```
+
+SMTP 需要同时配置 `SMTP_HOST` 与 `SMTP_TO`；发件人默认回退到 `SMTP_USER`，SSL
+默认开启；若 `SMTP_FROM` 和 `SMTP_USER` 都为空，发件地址使用 `alphaagents@localhost`。
+下列重试、退避、抖动、限流与去重设置仅用于 Webhook；SMTP 邮件只使用
+`NOTIFY_TIMEOUT_SECONDS` 超时并尝试发送一次，不经过重试、限流或去重。Webhook 投递可用
+`NOTIFY_MAX_ATTEMPTS`（默认 3）、
+`NOTIFY_BACKOFF_SECONDS`（0.5）、`NOTIFY_BACKOFF_MAX_SECONDS`（8）、
+`NOTIFY_TIMEOUT_SECONDS`（10）、`NOTIFY_JITTER`（0.5）调整；
+`NOTIFY_MIN_INTERVAL_SECONDS` 与 `NOTIFY_DEDUP_WINDOW_SECONDS` 默认均为 0。
+最终失败记录可通过 `GET /api/notify/dead-letters?limit=50` 查询。
 
 ### 任务化 API 与搜索
 

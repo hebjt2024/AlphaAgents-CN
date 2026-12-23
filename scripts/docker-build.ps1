@@ -4,25 +4,27 @@
     构建 AlphaAgents-CN Docker 镜像（可选多架构 / 推送）。
 
 .DESCRIPTION
-    - 版本号自动取自 pyproject.toml，同时打 <version> 与 latest 两个标签。
+    - 本地构建默认使用 pyproject.toml 版本；推送必须显式指定与 pyproject.toml 一致的新版本标签。
+    - 若标签已发布且当前跟踪文件与该 tag 不同，脚本会拒绝覆盖。
+    - 同时打 <version> 与 latest 两个标签。
     - 自动注入 OCI 标签（版本 / Git 提交 / 构建时间），便于溯源。
     - 多架构构建必须配合 -Push（Docker 无法把多架构镜像 load 到本地）。
 
 .EXAMPLE
-    # 本地单架构构建，产出 alphaagents-cn:0.3.0 与 :latest
+    # 本地单架构构建，产出 alphaagents-cn:0.7.4 与 :latest
     pwsh scripts/docker-build.ps1
 
 .EXAMPLE
-    # 国内网络加速 + 指定版本
-    pwsh scripts/docker-build.ps1 -Tag 0.3.1 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
+    # 发布前已将 pyproject.toml 更新到 0.7.5；国内网络加速 + 指定版本
+    pwsh scripts/docker-build.ps1 -Tag 0.7.5 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
 
 .EXAMPLE
-    # 多架构构建并推送到 GHCR
-    pwsh scripts/docker-build.ps1 -Registry ghcr.io/your-name -Platforms linux/amd64,linux/arm64 -Push
+    # 发布前已把 pyproject.toml 更新到 0.7.5；多架构构建并推送
+    pwsh scripts/docker-build.ps1 -Tag 0.7.5 -Registry ghcr.io/your-name -Platforms linux/amd64,linux/arm64 -Push
 
 .EXAMPLE
-    # 推到阿里云 ACR（需先 docker login）
-    pwsh scripts/docker-build.ps1 -Registry registry.cn-hangzhou.aliyuncs.com/your-ns -Push
+    # 发布前已把 pyproject.toml 更新到 0.7.5；推到阿里云 ACR（需先 docker login）
+    pwsh scripts/docker-build.ps1 -Tag 0.7.5 -Registry registry.cn-hangzhou.aliyuncs.com/your-ns -Push
 
 .EXAMPLE
     # 网络受限：换国内 apt/pip 源
@@ -48,6 +50,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$TagWasExplicit = -not [string]::IsNullOrWhiteSpace($Tag)
 
 function Write-Step([string]$Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
@@ -64,11 +67,40 @@ function Invoke-Native {
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 try {
+    if ($Push -and -not $TagWasExplicit) {
+        throw "推送时必须显式指定 -Tag 新版本，避免复用 pyproject.toml 中的已发布版本。"
+    }
+
     # ---- 版本 / 提交 / 时间 -------------------------------------------------
-    if (-not $Tag) {
-        $pyproject = Get-Content -Raw (Join-Path $Root "pyproject.toml")
-        $match = [regex]::Match($pyproject, '(?m)^version\s*=\s*"([^"]+)"')
-        if ($match.Success) { $Tag = $match.Groups[1].Value } else { $Tag = "dev" }
+    $pyproject = Get-Content -Raw (Join-Path $Root "pyproject.toml")
+    $match = [regex]::Match($pyproject, '(?m)^version\s*=\s*"([^"]+)"')
+    $ProjectVersion = if ($match.Success) { $match.Groups[1].Value } else { "dev" }
+    if (-not $Tag) { $Tag = $ProjectVersion }
+    $TagBase = ($Tag -split '-', 2)[0]
+    if ($TagBase -ne $ProjectVersion) {
+        throw "镜像标签 $Tag 与 pyproject.toml 版本 $ProjectVersion 不一致；请先同步版本号再构建。"
+    }
+    if ($Push) {
+        $releaseTag = "refs/tags/v$Tag"
+        $workingTreeStatus = git status --porcelain --untracked-files=all
+        if ($workingTreeStatus) {
+            throw "发布前必须提交或移除全部跟踪/未跟踪改动。"
+        }
+        & git remote get-url origin *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "发布前必须配置 origin，以检查远端是否已有该版本标签。"
+        }
+        & git show-ref --verify --quiet $releaseTag
+        if ($LASTEXITCODE -eq 0) {
+            throw "本地标签 $releaseTag 已存在，拒绝重复发布。"
+        }
+        $remoteTags = git ls-remote --tags origin $releaseTag "${releaseTag}^{}"
+        if ($LASTEXITCODE -ne 0) {
+            throw "无法检查 origin 上的发布标签；为避免覆盖，取消推送。"
+        }
+        if ($remoteTags) {
+            throw "远端标签 $releaseTag 已存在，拒绝覆盖已发布版本。"
+        }
     }
     $VcsRef = "unknown"
     try {
@@ -87,7 +119,9 @@ try {
     }
 
     Write-Host "镜像:      $FullImage"
-    Write-Host "标签:      $Tag, latest"
+    $publishLatest = (-not $Push) -or ($Tag -eq $ProjectVersion)
+    $tagSummary = if ($publishLatest) { "$Tag, latest" } else { $Tag }
+    Write-Host "标签:      $tagSummary"
     Write-Host "平台:      $Platforms"
     if ($AptMirror) { Write-Host "apt 镜像:  $AptMirror" }
     if ($PipIndexUrl) { Write-Host "pip 镜像:  $PipIndexUrl" }
@@ -123,11 +157,13 @@ try {
         "--builder", $Builder,
         "--platform", $Platforms,
         "--tag", "${FullImage}:$Tag",
-        "--tag", "${FullImage}:latest",
         "--build-arg", "APP_VERSION=$Tag",
         "--build-arg", "VCS_REF=$VcsRef",
         "--build-arg", "BUILD_DATE=$BuildDate"
     )
+    if ($publishLatest) {
+        $buildArgs += @("--tag", "${FullImage}:latest")
+    }
     if ($PipIndexUrl) {
         $buildArgs += @("--build-arg", "PIP_INDEX_URL=$PipIndexUrl")
     }
@@ -155,8 +191,10 @@ try {
     Write-Host "构建完成: $FullImage" -ForegroundColor Green
     if (-not $Push) {
         Write-Host "本地验证：docker run --rm -p 8000:8000 --env-file .env $FullImage`:$Tag"
-    } else {
+    } elseif ($publishLatest) {
         Write-Host "已推送：$FullImage`:$Tag 和 $FullImage`:latest"
+    } else {
+        Write-Host "已推送：$FullImage`:$Tag（预发布标签，不更新 latest）"
     }
 }
 finally {
