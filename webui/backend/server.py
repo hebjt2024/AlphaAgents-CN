@@ -5465,7 +5465,7 @@ async def api_paper_advance(
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = os.getenv("APP_VERSION", "0.7.8")
+APP_VERSION = os.getenv("APP_VERSION", "0.7.9")
 
 frontend_dir = os.path.join(os.path.dirname(__file__), "..", "frontend")
 

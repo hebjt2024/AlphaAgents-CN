@@ -60,7 +60,7 @@ curl http://127.0.0.1:8000/readyz    # {"status":"ready", ...}
 ### 3.1 本地单架构
 
 ```bash
-docker build -t alphaagents-cn:0.7.8 -t alphaagents-cn:latest .
+docker build -t alphaagents-cn:0.7.9 -t alphaagents-cn:latest .
 ```
 
 用脚本（自动从 `pyproject.toml` 读版本、注入 Git 提交与构建时间）：
@@ -119,22 +119,22 @@ pwsh scripts/docker-build.ps1 -Proxy http://127.0.0.1:7890
 
 ```bash
 bash scripts/docker-build.sh \
-  -t 0.7.8 -r ghcr.io/your-name -a linux/amd64,linux/arm64 -P
+  -t 0.7.9 -r ghcr.io/your-name -a linux/amd64,linux/arm64 -P
 ```
 
-以上发布命令以新版本 `0.7.8` 为例；执行前需先将 `pyproject.toml` 的版本更新为该值，
+以上发布命令以新版本 `0.7.9` 为例；执行前需先将 `pyproject.toml` 的版本更新为该值，
 提交干净工作区并执行 `git fetch --tags origin`；构建/推送脚本会检查本地和远端 tag，拒绝复用。
 不要复用已存在的 `v0.7.5` tag（该 tag 对应的 Action 未完成构建），也不要覆盖已发布的 `0.7.4`。
 直接调用 `docker buildx --push` 会绕过这些保护，
 生产发布请使用上面的构建脚本。用 Compose 本地构建时，
-同时通过 `.env` 中的 `APP_VERSION=0.7.8` 覆盖默认值；Dockerfile 会校验镜像版本与包版本一致。
+同时通过 `.env` 中的 `APP_VERSION=0.7.9` 覆盖默认值；Dockerfile 会校验镜像版本与包版本一致。
 
 ### 3.4 构建参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `PYTHON_VERSION` | `3.11` | 基础镜像 Python 版本（3.10–3.12 均可） |
-| `APP_VERSION` | `0.7.8` | 写入 OCI 标签与 WebUI `/readyz` / OpenAPI 版本 |
+| `APP_VERSION` | `0.7.9` | 写入 OCI 标签与 WebUI `/readyz` / OpenAPI 版本 |
 | `VCS_REF` | `unknown` | Git 提交号，写入 `image.revision` |
 | `BUILD_DATE` | `unknown` | 构建时间，写入 `image.created` |
 | `APP_UID` / `APP_GID` | `1000` | 容器内运行用户，Linux 上与宿主机目录属主保持一致 |
@@ -144,7 +144,7 @@ bash scripts/docker-build.sh \
 
 ### 3.5 标签规范
 
-- 发布：`<version>`（如 `0.7.8`）与 `latest`
+- 发布：`<version>`（如 `0.7.9`）与 `latest`
 - 手动构建：`<version>-<分支slug>.<run_number>`
 - `latest` 仅随正式版本 tag 发布更新；手动预发布构建只推送带版本的标签
 
@@ -163,13 +163,13 @@ bash scripts/docker-build.sh \
 
 ```bash
 # 推荐：一键发布脚本（自动完成：版本号对齐 → 提交 → push main → 打 tag → push tag）
-bash scripts/release.sh 0.7.8          # Linux / macOS / Git Bash
-pwsh scripts/release.ps1 0.7.8         # Windows
+bash scripts/release.sh 0.7.9          # Linux / macOS / Git Bash
+pwsh scripts/release.ps1 0.7.9         # Windows
 
 # 脚本等价的手动步骤（了解原理用，日常请直接用脚本）：
-# 1. 先把 pyproject.toml 的 version 更新为未使用的新版本（例如 0.7.8）
+# 1. 先把 pyproject.toml 的 version 更新为未使用的新版本（例如 0.7.9）
 #    并同步 Dockerfile / uv.lock 等文件后提交推送；
-# 2. git tag v0.7.8 && git push origin v0.7.8
+# 2. git tag v0.7.9 && git push origin v0.7.9
 ```
 
 > 发布门禁：tag `vX.Y.Z` 所指提交的 `pyproject.toml` version 必须等于 `X.Y.Z`，
@@ -177,7 +177,7 @@ pwsh scripts/release.ps1 0.7.8         # Windows
 > 若版本提升提交已存在、只差打 tag，脚本会自动进入 tag-only 模式直接补打。
 
 镜像地址：`ghcr.io/<owner>/<repo>:<version>`（`owner/repo` 会自动转小写）。
-`0.7.4` 是最近一次成功发布的版本；`v0.7.5` tag 已存在但没有成功构建镜像，本次版本改为 `0.7.8`。
+`0.7.4` 是最近一次成功发布的版本；`v0.7.5` tag 已存在但没有成功构建镜像，本次版本改为 `0.7.9`。
 
 拉取前如需鉴权：`echo $GITHUB_TOKEN | docker login ghcr.io -u <user> --password-stdin`
 （公开仓库的 public 包可直接匿名拉取）。
@@ -185,14 +185,14 @@ pwsh scripts/release.ps1 0.7.8         # Windows
 ### 4.2 手动推送
 
 ```bash
-# 使用新版本标签（例如 0.7.8），不要覆盖已发布标签
-# 构建命令任选一种，先把 pyproject.toml version 更新为 0.7.8
-bash scripts/docker-build.sh -t 0.7.8
-pwsh scripts/docker-build.ps1 -Tag 0.7.8
-# 推送命令任选一种（本地镜像名为 alphaagents-cn:0.7.8）
+# 使用新版本标签（例如 0.7.9），不要覆盖已发布标签
+# 构建命令任选一种，先把 pyproject.toml version 更新为 0.7.9
+bash scripts/docker-build.sh -t 0.7.9
+pwsh scripts/docker-build.ps1 -Tag 0.7.9
+# 推送命令任选一种（本地镜像名为 alphaagents-cn:0.7.9）
 docker login ghcr.io
-bash scripts/docker-push.sh -r ghcr.io/your-name -t 0.7.8 -l
-pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.7.8 -AlsoLatest
+bash scripts/docker-push.sh -r ghcr.io/your-name -t 0.7.9 -l
+pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.7.9 -AlsoLatest
 ```
 
 ### 4.3 其它仓库
@@ -207,8 +207,8 @@ pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.7.8 -AlsoLatest
 构建时直接指定仓库前缀即可（`-Registry/-r` 或 `IMAGE_REPO`）：
 
 ```bash
-# 发布当前工作区改动时先将 pyproject.toml version 更新到新版本（例如 0.7.8）
-bash scripts/docker-build.sh -t 0.7.8 -r registry.cn-hangzhou.aliyuncs.com/your-ns -P
+# 发布当前工作区改动时先将 pyproject.toml version 更新到新版本（例如 0.7.9）
+bash scripts/docker-build.sh -t 0.7.9 -r registry.cn-hangzhou.aliyuncs.com/your-ns -P
 ```
 
 **同时推多个仓库**（在 `docker.yml` 的 build 步骤里加登录 + 在 metadata 里加 images）：
@@ -259,7 +259,7 @@ mkdir -p /opt/alphaagents && cd /opt/alphaagents
 cp .env.docker.example .env && vi .env      # 填 LLM 密钥，建议设 WEBUI_API_KEY
 
 export IMAGE_REPO=ghcr.io/your-name/alphaagents-cn
-export IMAGE_TAG=0.7.8  # v0.7.8 发布成功后部署此版本
+export IMAGE_TAG=0.7.9  # v0.7.9 发布成功后部署此版本
 
 docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
@@ -268,9 +268,9 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 或用脚本：
 
 ```bash
-# v0.7.8 发布成功后的部署示例
-bash scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.8
-pwsh scripts/docker-deploy.ps1 -ImageRepo ghcr.io/your-name/alphaagents-cn -ImageTag 0.7.8
+# v0.7.9 发布成功后的部署示例
+bash scripts/docker-deploy.sh -r ghcr.io/your-name/alphaagents-cn -t 0.7.9
+pwsh scripts/docker-deploy.ps1 -ImageRepo ghcr.io/your-name/alphaagents-cn -ImageTag 0.7.9
 ```
 
 ### 6.2 Linux 目录权限（最常见坑）
@@ -409,7 +409,7 @@ docker compose down -v                 # 连具名卷一起删（慎用）
 **升级**：
 
 ```bash
-export IMAGE_TAG=0.7.8  # v0.7.8 发布成功后使用
+export IMAGE_TAG=0.7.9  # v0.7.9 发布成功后使用
 docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```
