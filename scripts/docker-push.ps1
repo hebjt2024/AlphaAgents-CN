@@ -10,11 +10,11 @@
 .EXAMPLE
     # 先登录（只需一次）
     docker login ghcr.io
-    pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.7.7
+    pwsh scripts/docker-push.ps1 -Registry ghcr.io/your-name -Tag 0.7.8
 
 .EXAMPLE
     # 推送到阿里云 ACR，并同时更新 latest
-    pwsh scripts/docker-push.ps1 -Registry registry.cn-hangzhou.aliyuncs.com/your-ns -Tag 0.7.7 -AlsoLatest
+    pwsh scripts/docker-push.ps1 -Registry registry.cn-hangzhou.aliyuncs.com/your-ns -Tag 0.7.8 -AlsoLatest
 #>
 [CmdletBinding()]
 param(

@@ -6,7 +6,7 @@
 #   scripts/docker-build.sh                          # 本地单架构
 #   scripts/docker-build.sh -t 0.3.1                 # 指定标签
 #   scripts/docker-build.sh -p https://pypi.tuna.tsinghua.edu.cn/simple
-#   scripts/docker-build.sh -t 0.7.7 -r ghcr.io/your-name -P \
+#   scripts/docker-build.sh -t 0.7.8 -r ghcr.io/your-name -P \
 #       -a linux/amd64,linux/arm64                   # 多架构并推送
 #
 # 参数：

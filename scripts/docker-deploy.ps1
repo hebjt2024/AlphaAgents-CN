@@ -18,8 +18,8 @@
     pwsh scripts/docker-deploy.ps1 -Build
 
 .EXAMPLE
-    # 服务器：拉取 GHCR 上的 0.7.7 并启动
-    pwsh scripts/docker-deploy.ps1 -ImageRepo ghcr.io/your-name/alphaagents-cn -ImageTag 0.7.7
+    # 服务器：拉取 GHCR 上的 0.7.8 并启动
+    pwsh scripts/docker-deploy.ps1 -ImageRepo ghcr.io/your-name/alphaagents-cn -ImageTag 0.7.8
 #>
 [CmdletBinding()]
 param(

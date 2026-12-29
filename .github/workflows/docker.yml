@@ -7,10 +7,10 @@
 #   日常 push 到 main 只跑 ci.yml 测试，不再触发镜像构建。
 #
 # 精简标签策略（每次构建最多 2 个标签，避免一堆 sha-/分支名）：
-#   - 基础版本 BASE 取自 pyproject.toml 的 version（当前 0.7.7）。
+#   - 基础版本 BASE 取自 pyproject.toml 的 version（当前 0.7.8）。
 #   - 发布（push tag vX.Y.Z）  → 镜像标签 `X.Y.Z` + `latest`。
 #   - 手动触发（非 tag）       → `BASE-<分支slug>.<run_number>`，不更新 latest。
-#     例：`0.7.7-main.42`。run_number 单调递增，非随机串。
+#     例：`0.7.8-main.42`。run_number 单调递增，非随机串。
 #   - 不再打 `sha-xxxx` / 分支名 / `X.Y` 等冗余标签。
 #   - 完整版本号写入 OCI `image.version`（APP_VERSION build-arg）。
 #
@@ -27,8 +27,8 @@
 #   3. 发布（语义化版本）：先把 pyproject.toml version 改成 X.Y.Z，
 #      git tag vX.Y.Z && git push origin vX.Y.Z
 #   4. 拉取：
-#      docker pull ghcr.io/<owner>/<repo>:0.7.7
-#      docker pull registry.cn-hangzhou.aliyuncs.com/cuijingtao-image/alpha-agents:0.7.7
+#      docker pull ghcr.io/<owner>/<repo>:0.7.8
+#      docker pull registry.cn-hangzhou.aliyuncs.com/cuijingtao-image/alpha-agents:0.7.8
 # =============================================================================
 name: Docker
 
