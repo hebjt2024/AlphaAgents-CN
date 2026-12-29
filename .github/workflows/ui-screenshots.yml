@@ -2,6 +2,7 @@ name: UI Screenshots
 
 on:
   push:
+    branches: [main, master]
     paths:
       - "webui/frontend/**"
       - "webui/backend/**"
@@ -47,8 +48,9 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          # 该 job 每次只跑冒烟测试，缓存收益低；关闭后不会执行缓存的 post 清理步骤
+          # （setup-uv@v5 Post 步骤在 uv 0.14 上 cache prune 退出码 2，会导致 job 误判失败）。
+          enable-cache: false
 
       - name: 安装后端
         run: uv sync --frozen --extra dev
