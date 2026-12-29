@@ -486,6 +486,20 @@ def get_margin_snapshot(
     return _cache_set(key, result)
 
 
+def _extract_session_date(frame: pd.DataFrame) -> str | None:
+    """从数据源返回的日期/更新时间列中提取显式交易日；没有则返回 None。"""
+    if frame is None or frame.empty:
+        return None
+    for column in frame.columns:
+        name = str(column)
+        if not any(token in name for token in ("日期", "更新", "数据时间")):
+            continue
+        values = pd.to_datetime(frame[column], errors="coerce").dropna()
+        if not values.empty:
+            return values.max().date().isoformat()
+    return None
+
+
 def _rotation_frame(indicator: str, warnings: list[str]) -> pd.DataFrame:
     func = _first_attr(
         "stock_fund_flow_sector_rank_em", "stock_sector_fund_flow_rank"
@@ -501,6 +515,7 @@ def _rotation_frame(indicator: str, warnings: list[str]) -> pd.DataFrame:
     if frame is None or frame.empty:
         return pd.DataFrame()
     frame = frame.copy()
+    session_date = _extract_session_date(frame)
     mapping = {
         "名称": "name",
         f"{indicator}涨跌幅": "change_pct",
@@ -514,7 +529,105 @@ def _rotation_frame(indicator: str, warnings: list[str]) -> pd.DataFrame:
     for column in ("change_pct", "main_net", "main_net_ratio"):
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    if session_date:
+        frame.attrs["session_date"] = session_date
     return frame
+
+
+def get_industry_rotation_universe(
+    curr_date: str | None = None,
+) -> dict[str, Any]:
+    """完整行业轮动横截面（不截断），并显式返回数据源 session_date。
+
+    ``get_industry_rotation`` 返回的是截断后的 top/bottom，且 ``as_of`` 只是
+    本机日历日期，不能用于横截面百分位或 point-in-time 校验。本函数复用同一
+    数据源，但保留全部行业，并把提供方日期列（若存在）作为 ``session_date``；
+    提供方没有日期列时 ``session_date`` 为 None（调用方必须 fail-closed）。
+    """
+    guarded = _historical_guard(curr_date)
+    if guarded:
+        return {
+            "success": False,
+            "session_date": None,
+            "as_of": today_cn().isoformat(),
+            "rows": [],
+            "message": guarded.get("message", "历史行业数据不可用"),
+            "warnings": guarded.get("warnings") or [],
+        }
+    key = "rotation:universe"
+    cached = _cache_get(key, ROTATION_TTL)
+    if cached is not None:
+        return cached
+    warnings: list[str] = []
+    frames = {
+        "today": _rotation_frame("今日", warnings),
+        "5d": _rotation_frame("5日", warnings),
+        "10d": _rotation_frame("10日", warnings),
+    }
+    base = frames["5d"] if not frames["5d"].empty else frames["today"]
+    if base.empty:
+        return {
+            "success": False,
+            "session_date": None,
+            "as_of": today_cn().isoformat(),
+            "rows": [],
+            "message": "行业轮动数据不可用",
+            "warnings": warnings,
+        }
+    session_dates = {
+        frame.attrs.get("session_date")
+        for frame in frames.values()
+        if frame is not None and not frame.empty and frame.attrs.get("session_date")
+    }
+    session_date = next(iter(session_dates)) if len(session_dates) == 1 else None
+    merged = base.rename(
+        columns={
+            "change_pct": "change_5d",
+            "main_net": "main_net_5d",
+            "main_net_ratio": "main_net_ratio_5d",
+            "top_stock": "top_stock_5d",
+        }
+    )
+    for suffix, frame in (("today", frames["today"]), ("10d", frames["10d"])):
+        if frame.empty:
+            continue
+        renamed = frame.rename(
+            columns={
+                "change_pct": f"change_{suffix}",
+                "main_net": f"main_net_{suffix}",
+                "main_net_ratio": f"main_net_ratio_{suffix}",
+                "top_stock": f"top_stock_{suffix}",
+            }
+        )
+        merged = merged.merge(
+            renamed, on="name", how="outer", suffixes=("", f"_{suffix}")
+        )
+    if frames["5d"].empty:
+        merged["change_5d"] = None
+        merged["main_net_ratio_5d"] = None
+        warnings.append("5日行业资金流不可用")
+    rows: list[dict[str, Any]] = []
+    for _, row in merged.iterrows():
+        name = _text(row.get("name"))
+        if not name:
+            continue
+        rows.append(
+            {
+                "name": name,
+                "change_today": _num(row.get("change_today")),
+                "change_5d": _num(row.get("change_5d")),
+                "change_10d": _num(row.get("change_10d")),
+                "main_net_ratio_5d": _num(row.get("main_net_ratio_5d")),
+            }
+        )
+    result = {
+        "success": True,
+        "session_date": session_date,
+        "as_of": today_cn().isoformat(),
+        "rows": rows,
+        "warnings": warnings,
+    }
+    return _cache_set(key, result)
 
 
 def get_industry_rotation(

@@ -1466,7 +1466,44 @@ function reportView(data) {
     model_decision: pick('model_decision'),
     run_metrics: pick('run_metrics'),
     decision_text_plain: pick('decision_text_plain'),
+    shadow_factor_score: pick('shadow_factor_score'),
+    citation_audit: pick('citation_audit'),
   };
+}
+function shadowFactorCardHtml(shadow) {
+  const s = asRecord(shadow);
+  if (!Object.keys(s).length) return '';
+  if (s.status === 'not_point_in_time_safe') {
+    return `<section class="trust-block shadow-factor-card" aria-label="实验性影子因子分"><h4>实验性影子因子分（未验证，不参与评级/仓位）</h4><p class="muted">历史日期或策略日期不匹配：影子分不可用（非 point-in-time）。</p></section>`;
+  }
+  const comps = asRecord(s.components);
+  const labels = { market_environment: '市场环境', industry: '行业', company: '公司', technical: '技术' };
+  const rows = Object.keys(labels).map(key => {
+    const c = asRecord(comps[key]);
+    const score = finiteNumber(c.score);
+    const source = asRecord(c.source);
+    const status = c.status === 'ok' && score !== null ? '有效' : '不可用';
+    return `<tr><td>${labels[key]}</td><td style="text-align:right;">${score !== null ? escapeHtml(String(score)) : '—'}</td><td>${status}</td><td>${escapeHtml(valueText(source.name))}${source.data_date ? ' · ' + escapeHtml(valueText(source.data_date)) : ''}</td></tr>`;
+  }).join('');
+  const composite = finiteNumber(s.composite_score);
+  return `<section class="trust-block shadow-factor-card" aria-label="实验性影子因子分">
+    <h4>实验性影子因子分（未验证，不参与评级/仓位）</h4>
+    <p>综合影子分：<b>${composite !== null ? escapeHtml(String(composite)) : '不可用'}</b> · 覆盖度 ${escapeHtml(valueText(s.component_coverage ?? '—'))} · mask <code>${escapeHtml(valueText(s.component_mask || '—'))}</code></p>
+    <div class="table-wrap"><table class="data"><thead><tr><th>分项</th><th style="text-align:right;">分数</th><th>状态</th><th>来源 / 日期</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="muted">该分数仅用于诊断与后续探索性评估，与最终评级/仓位无关，也不与模型评级做对照。</p>
+  </section>`;
+}
+function citationAuditHtml(audit) {
+  const a = asRecord(audit);
+  if (!Object.keys(a).length) return '';
+  const items = asList(a.items);
+  if (!items.length) return '';
+  const summary = asRecord(a.summary);
+  const rows = items.map(item => {
+    const rec = asRecord(item);
+    return `<tr><td>${escapeHtml(valueText(rec.citation))}</td><td>${escapeHtml(valueText(rec.category) || '未归类')}</td><td>${escapeHtml(valueText(rec.status))}</td><td>${escapeHtml(valueText(rec.temporal_status))}</td></tr>`;
+  }).join('');
+  return `<details class="report-section" aria-label="引用来源核验"><summary>引用来源核验（仅类别一致性） · 匹配 ${escapeHtml(valueText(summary.matched ?? 0))} / 未匹配 ${escapeHtml(valueText(summary.unmatched ?? 0))} / 未归类 ${escapeHtml(valueText(summary.unmapped ?? 0))}</summary><div class="report-section-body"><p class="muted">仅核对来源类别与实际取数是否一致，不验证引用语义真实性；时间性未验证不代表来源不可用。</p><div class="table-wrap"><table class="data"><thead><tr><th>引用</th><th>类别</th><th>类别匹配</th><th>时间性</th></tr></thead><tbody>${rows}</tbody></table></div></div></details>`;
 }
 function markdownContent(value) {
   if (value === undefined || value === null || value === '') return '';
@@ -1695,7 +1732,7 @@ function finalDecisionSectionHtml(view, plainText = false) {
     || markdownContent(view.source.decision_text_plain)
     || markdownContent(view.meta.decision_text_plain);
   const text = plainText ? original : (plain || original);
-  return reportDetailsHtml('最终决策', `<div class="md">${renderMarkdown(text)}</div>`, true, 'final-decision');
+  return reportDetailsHtml('最终决策', `<div class="md">${renderMarkdown(text)}</div>`, false, 'final-decision');
 }
 const EVIDENCE_REPORT_KEYS = ['market_report', 'strategy_report', 'news_report', 'fundamentals_report', 'sentiment_report'];
 const DEBATE_REPORT_KEYS = ['investment_plan', 'trader_investment_plan'];
@@ -1757,7 +1794,12 @@ function renderResult(data) {
     {
       id: 'summary',
       title: '结论',
-      html: [plainSummarySectionHtml(view), trustSummaryHtml(data)].filter(Boolean).join(''),
+      html: [
+        plainSummarySectionHtml(view),
+        shadowFactorCardHtml(view.shadow_factor_score),
+        citationAuditHtml(view.citation_audit),
+        trustSummaryHtml(data),
+      ].filter(Boolean).join(''),
     },
     {
       id: 'decision',
@@ -1811,6 +1853,10 @@ function exportResultMarkdown(data = state.lastResult) {
     const title = blocked ? `${REPORT_TITLES[key]} · 原始分析，已被门禁阻断` : REPORT_TITLES[key];
     if (text) md += `## ${title}\n\n${text}\n\n`;
   });
+  const shadowMd = markdownContent(view.reports.shadow_factor_score);
+  if (shadowMd) md += `## 实验性影子因子分（不参与评级/仓位）\n\n${shadowMd}\n\n`;
+  const citationMd = markdownContent(view.reports.citation_audit);
+  if (citationMd) md += `## 引用来源核验（仅类别一致性）\n\n${citationMd}\n\n`;
   const structuredMd = markdownContent(view.reports.decision_structured) || markdownContent(view.decision_structured);
   if (structuredMd) md += `## ${blocked ? '原始结构化块（已被门禁阻断）' : '原始结构化块'}\n\n${structuredMd}\n\n`;
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
@@ -3766,6 +3812,8 @@ async function openReport(id) {
     } else if (plainSummary) {
       summaryParts.push(reportDetailsHtml('人话结论', `<div class="md">${renderMarkdown(markdownContent(plainSummary))}</div>`, true, 'plain-details'));
     }
+    summaryParts.push(shadowFactorCardHtml(view.shadow_factor_score));
+    summaryParts.push(citationAuditHtml(view.citation_audit));
     summaryParts.push(trustSummaryHtml(r));
     const decisionParts = [decisionSectionsHtml(view)];
     const finalTradeDecision = view.source.decision_text || view.reports.final_trade_decision;
@@ -4470,10 +4518,44 @@ async function loadEvaluation() {
     if (!data.success) throw new Error(data.message || '评估失败');
     state.evaluation = data;
     renderEvaluation(data);
+    loadShadowFactorEvaluation(ticker);
   } catch (e) {
     $('evalRowsTable').innerHTML = tableErrorHtml('评估失败: ' + String(e), 8, 'loadEvaluation()');
     $('evalHorizonTable').innerHTML = tableErrorHtml('评估失败', 6, 'loadEvaluation()');
     $('evalWarning').style.display = 'none';
+    loadShadowFactorEvaluation(ticker);
+  }
+}
+async function loadShadowFactorEvaluation(ticker) {
+  const table = $('evalShadowTable');
+  const meta = $('evalShadowMeta');
+  if (!table) return;
+  try {
+    const query = new URLSearchParams({ limit: '200', horizons: '5,10,20' });
+    if (ticker) query.set('ticker', ticker);
+    const data = await apiFetch('/api/evaluation/shadow-factors?' + query.toString());
+    if (!data.success) throw new Error(data.message || '影子因子评估失败');
+    const groups = data.groups || [];
+    const factorLabels = { composite: '影子综合分', market_environment: '市场环境', industry: '行业', company: '公司', technical: '技术' };
+    if (meta) {
+      meta.textContent = `评估时点 ${data.evaluation_as_of || ''} · 报告快照 ${(data.population && data.population.input_count) || 0} 条 · 残余风险：${data.residual_risk_warning || ''}`;
+    }
+    table.innerHTML = groups.length
+      ? groups.map(g => `<tr>
+          <td>${escapeHtml(factorLabels[g.factor] || g.factor || '')}</td>
+          <td>${escapeHtml(valueText(g.score_band))}</td>
+          <td><code>${escapeHtml(valueText(g.component_mask || '—'))}</code></td>
+          <td>${escapeHtml(valueText(g.horizon))} 日</td>
+          <td style="text-align:right;">${g.input_count || 0}</td>
+          <td style="text-align:right;">${g.effective_n || 0}</td>
+          <td style="text-align:right;" class="${Number(g.mean_net_forward_return || 0) >= 0 ? 'up' : 'down'}">${g.mean_net_forward_return === null || g.mean_net_forward_return === undefined ? '—' : pct(g.mean_net_forward_return)}</td>
+          <td style="text-align:right;">${g.net_positive_rate === null || g.net_positive_rate === undefined ? '—' : pct(g.net_positive_rate, 1)}</td>
+          <td>${g.sample_insufficient ? '<span class="down">样本不足</span>' : '<span class="up">探索性</span>'}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="9" class="muted">暂无影子因子样本（历史日期不生成影子分）</td></tr>';
+  } catch (e) {
+    if (meta) meta.textContent = '';
+    table.innerHTML = tableErrorHtml('影子因子评估失败: ' + String(e), 9, 'loadShadowFactorEvaluation()');
   }
 }
 function renderEvaluation(data) {

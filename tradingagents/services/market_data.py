@@ -257,6 +257,7 @@ def load_prices(
     adjust: str = "qfq",
     source: str = "akshare",
     use_cache: bool | None = None,
+    append_realtime: bool = True,
 ) -> pd.DataFrame:
     """本地优先读取行情；缺失区间用 ``fetch`` 补齐。
 
@@ -277,11 +278,19 @@ def load_prices(
 
     enabled = market_cache_enabled() if use_cache is None else bool(use_cache)
     if not enabled:
-        return _append_realtime_bar(
-            normalize_price_frame(fetch(code, start, end)), code, end
-        )
+        frame = normalize_price_frame(fetch(code, start, end))
+        before_rows = len(frame)
+        if append_realtime:
+            frame = _append_realtime_bar(frame, code, end)
+        frame.attrs["price_provenance"] = {
+            "adjust_requested": adjust,
+            "adjust_used": adjust,
+            "realtime_appended": bool(len(frame) > before_rows),
+        }
+        return frame
 
     warnings: list[str] = []
+    used_unadjusted = False
     ranges = missing_ranges(code, start, end, adjust=adjust)
     drift_detected = False
     for range_start, range_end in ranges:
@@ -338,6 +347,7 @@ def load_prices(
         fallback = load_daily_bars(code, start, end, adjust=UNADJUSTED_ADJUST)
         if not fallback.empty:
             frame = fallback
+            used_unadjusted = True
             warnings.append(
                 "本地仅有不复权行情：跨除权日的价格与涨跌幅可能与前复权基准不一致，"
                 "涉及复权比较时请以正式前复权数据复核。"
@@ -359,6 +369,7 @@ def load_prices(
             )
             if not fallback.empty:
                 frame = fallback
+                used_unadjusted = True
                 warnings.append(
                     "本地仅有不复权行情：跨除权日的价格与涨跌幅可能与前复权基准不一致，"
                     "涉及复权比较时请以正式前复权数据复核。"
@@ -366,7 +377,18 @@ def load_prices(
     if warnings:
         frame.attrs["warnings"] = warnings
     # 收盘后日线源滞后：用实时快照补当日临时 bar（不写库、仅内存）。
-    return _append_realtime_bar(frame, code, end)
+    before_rows = len(frame)
+    if append_realtime:
+        frame = _append_realtime_bar(frame, code, end)
+    realtime_appended = len(frame) > before_rows
+    if warnings:
+        frame.attrs["warnings"] = warnings
+    frame.attrs["price_provenance"] = {
+        "adjust_requested": adjust,
+        "adjust_used": UNADJUSTED_ADJUST if used_unadjusted else adjust,
+        "realtime_appended": bool(realtime_appended),
+    }
+    return frame
 
 
 def sync_symbol(

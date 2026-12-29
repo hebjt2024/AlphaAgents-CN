@@ -1357,6 +1357,9 @@ def run_analysis_sync(
         if isinstance(final_state, dict):
             final_state["data_provenance"] = provenance_entries
 
+        from tradingagents.services.citation_audit import (
+            format_citation_audit_markdown,
+        )
         from tradingagents.services.decision_plan import (
             build_decision_plan,
             compare_decisions,
@@ -1380,6 +1383,9 @@ def run_analysis_sync(
             explain_terms,
             format_plain_summary,
             strip_structured_block,
+        )
+        from tradingagents.services.shadow_factors import (
+            format_shadow_factor_markdown,
         )
 
         structured_decision = final_state.get("decision_structured") or (
@@ -1534,6 +1540,16 @@ def run_analysis_sync(
         provenance_markdown = render_markdown(provenance_entries)
         if provenance_markdown:
             reports["data_provenance"] = provenance_markdown
+        shadow_markdown = format_shadow_factor_markdown(
+            final_state.get("shadow_factor_score")
+        )
+        if shadow_markdown:
+            reports["shadow_factor_score"] = shadow_markdown
+        citation_markdown = format_citation_audit_markdown(
+            final_state.get("citation_audit")
+        )
+        if citation_markdown:
+            reports["citation_audit"] = citation_markdown
 
         report_id = None
         if not active_cancel_event.is_set():
@@ -1569,6 +1585,8 @@ def run_analysis_sync(
                         # 白话版：让报告中心回读也能拿到，与即时渲染/调度落库保持一致
                         "decision_text_plain": decision_text_plain,
                         "data_provenance": provenance_entries,
+                        "shadow_factor_score": final_state.get("shadow_factor_score"),
+                        "citation_audit": final_state.get("citation_audit"),
                     },
                 )
             except ApiError:
@@ -1603,6 +1621,8 @@ def run_analysis_sync(
             "portfolio_evaluation": portfolio_evaluation,
             "position_advice": position_advice,
             "plain_summary": plain_summary,
+            "shadow_factor_score": final_state.get("shadow_factor_score"),
+            "citation_audit": final_state.get("citation_audit"),
             "cancelled": cancelled,
         }
         # 结果是否成功落库：失败时前端需要提示"结果未持久化"
@@ -4364,6 +4384,41 @@ async def api_track_record(
             limit=limit,
             owner=owner,
             include_screener=include_screener,
+        )
+    except Exception as exc:
+        return error_payload(safe_exception_message(exc))
+
+
+@api_router.get("/evaluation/shadow-factors", tags=["评估"], summary="影子因子分桶前瞻评估（探索性）")
+async def api_shadow_factor_evaluation(
+    ticker: str | None = None,
+    limit: int = 200,
+    horizons: str = "5,10,20",
+    user: dict = Depends(current_user),
+):
+    try:
+        from tradingagents.services.factor_evaluation import evaluate_shadow_scores
+
+        parsed_horizons: list[int] = []
+        for part in str(horizons or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                value = int(part)
+            except ValueError:
+                continue
+            if 1 <= value <= 120:
+                parsed_horizons.append(value)
+        if not parsed_horizons:
+            parsed_horizons = [5, 10, 20]
+        owner = None if _is_admin_user(user) else (user or {}).get("username") or ""
+        return await run_in_threadpool(
+            evaluate_shadow_scores,
+            ticker=ticker,
+            limit=min(max(int(limit), 1), 200),
+            horizons=tuple(parsed_horizons),
+            owner=owner,
         )
     except Exception as exc:
         return error_payload(safe_exception_message(exc))

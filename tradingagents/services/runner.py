@@ -56,6 +56,9 @@ def run_analysis(
         )
         raise
 
+    from tradingagents.services.citation_audit import (
+        format_citation_audit_markdown,
+    )
     from tradingagents.services.decision_plan import (
         build_decision_plan,
         compare_decisions,
@@ -76,6 +79,9 @@ def run_analysis(
     from tradingagents.services.plain_language import (
         build_plain_summary,
         format_plain_summary,
+    )
+    from tradingagents.services.shadow_factors import (
+        format_shadow_factor_markdown,
     )
 
     structured_decision = final_state.get("decision_structured") or (
@@ -260,6 +266,16 @@ def run_analysis(
     provenance_markdown = render_markdown(provenance_entries)
     if provenance_markdown:
         reports["data_provenance"] = provenance_markdown
+    shadow_markdown = format_shadow_factor_markdown(
+        final_state.get("shadow_factor_score")
+    )
+    if shadow_markdown:
+        reports["shadow_factor_score"] = shadow_markdown
+    citation_markdown = format_citation_audit_markdown(
+        final_state.get("citation_audit")
+    )
+    if citation_markdown:
+        reports["citation_audit"] = citation_markdown
     if position_advice:
         reports["position_advice"] = position_advice["markdown"]
 
@@ -288,6 +304,8 @@ def run_analysis(
             "plain_summary": plain_summary,
             "decision_validation": decision_validation,
             "data_provenance": provenance_entries,
+            "shadow_factor_score": final_state.get("shadow_factor_score"),
+            "citation_audit": final_state.get("citation_audit"),
         },
     )
 
@@ -334,6 +352,8 @@ def run_analysis(
         "position_advice": position_advice,
         "plain_summary": plain_summary,
         "decision_validation": decision_validation,
+        "shadow_factor_score": final_state.get("shadow_factor_score"),
+        "citation_audit": final_state.get("citation_audit"),
         "final_state": final_state,
         "notification": notify_result,
     }

@@ -1160,6 +1160,46 @@ flowchart TD
             structured,
             evidence,
         )
+        # 影子因子分与引用核验只做诊断，必须在决策/证据门禁确定之后计算，
+        # 且任何异常都不能影响既有分析结果。
+        try:
+            from tradingagents.services.shadow_factors import (
+                collect_shadow_factor_score,
+            )
+
+            state["shadow_factor_score"] = collect_shadow_factor_score(
+                str(state.get("company_of_interest") or self.ticker or ""),
+                str(state.get("trade_date") or ""),
+                state.get("strategy_result") or {},
+            )
+        except Exception as exc:
+            logger.warning("影子因子分计算失败", exc_info=True)
+            state["shadow_factor_score"] = {
+                "schema": "shadow_factor_score",
+                "score_version": "shadow-v1",
+                "status": "unavailable",
+                "warnings": [f"影子因子分计算失败：{type(exc).__name__}: {exc}"],
+            }
+        try:
+            from datetime import datetime, timezone
+
+            from tradingagents.services.citation_audit import audit_citations
+
+            citations = (structured or {}).get("citations") or []
+            state["citation_audit"] = audit_citations(
+                citations,
+                state.get("data_provenance") or [],
+                str(state.get("trade_date") or ""),
+                observed_at=datetime.now(timezone.utc),
+            )
+        except Exception as exc:
+            logger.warning("引用来源核验失败", exc_info=True)
+            state["citation_audit"] = {
+                "schema": "citation_audit",
+                "success": False,
+                "items": [],
+                "warnings": [f"引用来源核验失败：{type(exc).__name__}: {exc}"],
+            }
         if self.config.get("plain_language_rewrite"):
             try:
                 rewritten = self.rewrite_in_plain_language(
